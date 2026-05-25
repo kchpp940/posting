@@ -3,21 +3,6 @@ import re
 
 
 FILE_SUFFIX = ".posting.yaml"
-FILE_SUFFIXES = (".posting.yaml", ".posting.yml")
-REQUEST_FILE_GLOBS = ("*.posting.yaml", "*.posting.yml")
-
-
-def is_request_file(filename: str) -> bool:
-    """Check if a filename is a request file (ends with either .posting.yaml or .posting.yml)."""
-    return filename.endswith(FILE_SUFFIXES)
-
-
-def get_request_file_suffix(filename: str) -> str:
-    """Get the suffix of a request file. Raises ValueError if not a request file."""
-    for suffix in FILE_SUFFIXES:
-        if filename.endswith(suffix):
-            return suffix
-    raise ValueError(f"Not a request file: {filename}")
 
 
 def slugify(text: str) -> str:

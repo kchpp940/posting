@@ -21,13 +21,7 @@ from posting.collection import Collection, RequestModel
 from posting.config import SETTINGS
 from posting.files import get_unique_request_filename
 from posting.help_data import HelpData
-from posting.save_request import (
-    FILE_SUFFIX,
-    FILE_SUFFIXES,
-    generate_request_filename,
-    get_request_file_suffix,
-    is_request_file,
-)
+from posting.save_request import generate_request_filename
 from posting.widgets.collection.new_request_modal import (
     NewRequestData,
     NewRequestModal,
@@ -37,6 +31,7 @@ from posting.widgets.tree import PostingTree
 
 
 TOGGLE_STYLE = Style.from_meta({"toggle": True}) + Style(dim=True)
+SUFFIX = ".posting.yaml"
 
 
 CollectionNode = Union[Collection, RequestModel]
@@ -173,9 +168,8 @@ Sub-collections cannot be deleted from the UI yet.
         # the label fully, so we return early.
 
         node_label = node._label.copy()
-        if is_request_file(node_label.plain):
-            suffix = get_request_file_suffix(node_label.plain)
-            node_label = Text(node_label.plain[: -len(suffix)], style=node_label.style)
+        if node_label.plain.endswith(SUFFIX):
+            node_label = Text(node_label.plain[: -len(SUFFIX)], style=node_label.style)
 
         if not self.is_mounted:
             return node_label
@@ -469,12 +463,7 @@ Sub-collections cannot be deleted from the UI yet.
             return
 
         new_name = cursor_request.name
-        original_filename = original_path.name
-        if is_request_file(original_filename):
-            suffix = get_request_file_suffix(original_filename)
-        else:
-            suffix = FILE_SUFFIX
-        new_filename = generate_request_filename(new_name) + suffix
+        new_filename = generate_request_filename(new_name) + ".posting.yaml"
         new_filename = get_unique_request_filename(new_filename, original_path.parent)
 
         new_path = (

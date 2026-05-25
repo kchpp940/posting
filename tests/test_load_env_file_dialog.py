@@ -190,12 +190,14 @@ def test_load_env_file_updates_app_state_and_variables(tmp_path) -> None:
 
     notifications: list[tuple[str, str | None]] = []
     published: list[None] = []
+    watcher_restarted: list[bool] = []
     app = SimpleNamespace(
         environment_files=(),
         settings=SimpleNamespace(use_host_environment=False),
         session_env={"FROM_SESSION": "2"},
         env_changed_signal=SimpleNamespace(publish=published.append),
         notify=lambda message, severity=None: notifications.append((message, severity)),
+        restart_environment_watcher=lambda: watcher_restarted.append(True),
     )
 
     loaded = load_env_file(app, "loaded.env", working_directory=tmp_path)
@@ -203,6 +205,7 @@ def test_load_env_file_updates_app_state_and_variables(tmp_path) -> None:
     assert loaded is True
     assert app.environment_files == (env_file.resolve(),)
     assert published == [None]
+    assert watcher_restarted == [True]
     assert notifications == [(f"Loaded environment from: {env_file.resolve()}", None)]
     assert get_variables()["FROM_FILE"] == "1"
     assert get_variables()["FROM_SESSION"] == "2"

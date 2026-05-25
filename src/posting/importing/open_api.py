@@ -32,8 +32,6 @@ from posting.collection import (
     RequestBody,
     RequestModel,
 )
-from posting.files import get_unique_request_filename
-from posting.save_request import FILE_SUFFIX, generate_request_filename
 
 
 from rich.console import Console
@@ -448,29 +446,6 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
                 url=f"${{BASE_URL}}{path}",
             )
 
-            # Determine which collection this request belongs to
-            if operation.summary and operation.tags:
-                tag = operation.tags[0]
-                target_collection = tag_collections.get(tag)
-                if target_collection is None:
-                    target_collection = Collection(
-                        path=spec_path.parent,
-                        name=tag,
-                    )
-                    tag_collections[tag] = target_collection
-                    main_collection.children.append(target_collection)
-            else:
-                target_collection = main_collection
-
-            # Generate a unique filename for this request
-            base_filename = generate_request_filename(request.name) or "request"
-            request_filename = f"{base_filename}{FILE_SUFFIX}"
-            request_filename = get_unique_request_filename(
-                request_filename, target_collection.path
-            )
-            request.path = target_collection.path / request_filename
-            target_collection.requests.append(request)
-
             # Add auth
             for security in operation.security or []:
                 for scheme_name, _scopes in security.items():
@@ -532,7 +507,21 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
                         form_data.append(FormItem(name=prop_name, value=""))
                     request.body = RequestBody(form_data=form_data)
 
-            console.print(f"Imported {len(main_collection.requests)} requests.")
+            if operation.summary and operation.tags:
+                tag = operation.tags[0]
+                tag_collection = tag_collections.get(tag)
+                if tag_collection is None:
+                    tag_collection = Collection(
+                        path=spec_path.parent,
+                        name=tag,
+                    )
+                    tag_collections[tag] = tag_collection
+                    main_collection.children.append(tag_collection)
+                tag_collection.requests.append(request)
+            else:
+                main_collection.requests.append(request)
+
+    console.print(f"Imported {len(main_collection.requests)} requests.")
     return main_collection
 
 

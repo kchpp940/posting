@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 from contextlib import redirect_stdout, redirect_stderr
 import os
@@ -1270,6 +1271,13 @@ class Posting(App[None], inherit_bindings=False):
         session (until the app is quit). This can be done via the scripting
         interface: pre-request or post-response scripts."""
 
+        self._env_watcher_worker: Any = None
+        """Reference to the current environment file watcher worker."""
+
+        self._env_watcher_token: int = 0
+        """Monotonically increasing token to identify the current watcher worker.
+        Used to prevent old workers from cleaning up references belonging to new ones."""
+
         super().__init__()
 
         # The animation is set AFTER the app is initialized intentionally,
@@ -1299,33 +1307,89 @@ class Posting(App[None], inherit_bindings=False):
         else:
             footer.compact = is_compact
 
-    @work(exclusive=True, group="environment-watcher")
-    async def watch_environment_files(self) -> None:
-        """Watching files that were passed in as the environment."""
+    async def _watch_environment_files_worker(self, watcher_token: int) -> None:
+        """Worker coroutine for watching environment files.
 
+        Args:
+            watcher_token: A token identifying this worker instance. Used to ensure
+                only the current worker can clean up its own reference, preventing
+                race conditions when switching env files.
+        """
         from watchfiles import awatch
 
-        async for changes in awatch(*self.environment_files):
-            # Reload the variables from the environment files.
-            load_variables(
-                self.environment_files,
-                self.settings.use_host_environment,
-                avoid_cache=True,
-            )
-            # Overlay the session variables on top of the environment variables.
-            update_variables(self.session_env)
+        try:
+            async for changes in awatch(*self.environment_files):
+                # Reload the variables from the environment files.
+                load_variables(
+                    self.environment_files,
+                    self.settings.use_host_environment,
+                    avoid_cache=True,
+                )
+                # Overlay the session variables on top of the environment variables.
+                update_variables(self.session_env)
 
-            # Notify the app that the environment has changed,
-            # which will trigger a reload of the variables in the relevant widgets.
-            # Widgets subscribed to this signal can reload as needed.
-            # For example, AutoComplete dropdowns will want to reload their
-            # candidate variables when the environment changes.
-            self.env_changed_signal.publish(None)
-            self.notify(
-                title="Environment changed",
-                message=f"Reloaded {len(changes)} dotenv files",
-                timeout=3,
+                # Notify the app that the environment has changed,
+                # which will trigger a reload of the variables in the relevant widgets.
+                # Widgets subscribed to this signal can reload as needed.
+                # For example, AutoComplete dropdowns will want to reload their
+                # candidate variables when the environment changes.
+                self.env_changed_signal.publish(None)
+                self.notify(
+                    title="Environment changed",
+                    message=f"Reloaded {len(changes)} dotenv files",
+                    timeout=3,
+                )
+        except asyncio.CancelledError:
+            # Worker was cancelled (likely due to switching env files)
+            # Only clean up if this is still the current active worker
+            if (
+                self._env_watcher_token == watcher_token
+                and self._env_watcher_worker is not None
+                and self._env_watcher_worker.is_cancelled
+            ):
+                self._env_watcher_worker = None
+            raise
+        finally:
+            # Ensure reference is cleaned up when the worker finishes for any reason
+            # Only clean up if this is still the current active worker
+            if self._env_watcher_token == watcher_token and self._env_watcher_worker is not None:
+                if self._env_watcher_worker.is_cancelled or self._env_watcher_worker.is_finished:
+                    self._env_watcher_worker = None
+
+    def start_environment_watcher(self) -> None:
+        """Start the environment file watcher with the current environment files.
+
+        This will cancel any existing watcher before starting a new one.
+        """
+        # Cancel any existing environment watcher and clean up references
+        if self._env_watcher_worker is not None:
+            if not self._env_watcher_worker.is_cancelled and not self._env_watcher_worker.is_finished:
+                self._env_watcher_worker.cancel()
+            self._env_watcher_worker = None
+
+        # Also cancel any other workers in the environment-watcher group
+        # as an extra safety measure
+        self.workers.cancel_group(self, "environment-watcher")
+
+        # Start a new watcher if watching is enabled and we have files to watch
+        if self.settings.watch_env_files and self.environment_files:
+            # Increment the token to identify this new worker
+            self._env_watcher_token += 1
+            current_token = self._env_watcher_token
+
+            self._env_watcher_worker = self.run_worker(
+                self._watch_environment_files_worker(current_token),
+                exclusive=True,
+                group="environment-watcher",
             )
+
+    def restart_environment_watcher(self) -> None:
+        """Restart the environment file watcher with the current environment files.
+
+        This should be called whenever the environment_files list changes,
+        such as when loading a new env file via the dialog.
+        """
+        self.start_environment_watcher()
 
     @work(exclusive=True, group="collection-watcher")
     async def watch_collection_files(self) -> None:
@@ -1442,7 +1506,7 @@ class Posting(App[None], inherit_bindings=False):
         self.spacing = self.settings.spacing
 
         if self.settings.watch_env_files:
-            self.watch_environment_files()
+            self.start_environment_watcher()
 
         if self.settings.watch_collection_files:
             self.watch_collection_files()

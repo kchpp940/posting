@@ -19,8 +19,6 @@ from posting.collection import (
     RequestModel,
     HttpRequestMethod,
 )
-from posting.files import get_unique_request_filename
-from posting.save_request import FILE_SUFFIX
 
 
 class Variable(BaseModel):
@@ -197,11 +195,7 @@ def process_item(
             for word in re.sub(r"[^A-Za-z0-9\.]+", " ", item.name).split()
         )
         request = format_request(item.name, item.request)
-        request_filename = f"{file_name}{FILE_SUFFIX}"
-        request_filename = get_unique_request_filename(
-            request_filename, parent_collection.path
-        )
-        request_path = parent_collection.path / request_filename
+        request_path = parent_collection.path / f"{file_name}.posting.yaml"
         request.path = request_path
         parent_collection.requests.append(request)
 
