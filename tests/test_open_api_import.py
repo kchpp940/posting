@@ -43,7 +43,7 @@ def test_import(tmp_path: Path):
     }
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(json.dumps(spec))
-    collection = import_openapi_spec(spec_path)
+    collection = import_openapi_spec(spec_path, tmp_path / "output")
 
     assert len(collection.requests) == 1
 
@@ -182,12 +182,13 @@ def test_import_openapi_3_0_without_components_and_with_server_url(tmp_path: Pat
     spec_path = tmp_path / "spec30_no_components.json"
     spec_path.write_text(json.dumps(spec))
 
-    collection = import_openapi_spec(spec_path)
+    output_path = tmp_path / "output"
+    collection = import_openapi_spec(spec_path, output_path)
 
     assert len(collection.requests) == 1
     assert collection.requests[0].url == "${BASE_URL}/health"
 
-    env_files = list(tmp_path.glob("*.env"))
+    env_files = list(output_path.glob("*.env"))
     assert len(env_files) == 1
     assert "BASE_URL=https://api.example.com" in env_files[0].read_text()
 
@@ -290,7 +291,7 @@ def test_import_unsupported_version(tmp_path: Path):
     spec_path = tmp_path / "spec_v2.json"
     spec_path.write_text(json.dumps(spec))
     with pytest.raises(ValueError, match="Unsupported OpenAPI version"):
-        import_openapi_spec(spec_path)
+        import_openapi_spec(spec_path, tmp_path / "output")
 
 
 def test_get_openapi_models_30():
@@ -305,3 +306,100 @@ def test_get_openapi_models_31():
     models = _get_openapi_models("3.1.0")
     OpenAPI = models[0]
     assert "v3_0" not in OpenAPI.__module__
+
+
+def test_import_openapi_spec_explicit_output_new_directory(tmp_path: Path):
+    """Test OpenAPI import into an explicit --output directory (new)."""
+    spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test API", "version": "1.0"},
+        "paths": {
+            "/users": {
+                "get": {
+                    "summary": "List Users",
+                    "tags": ["Users"],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    spec_path = tmp_path / "openapi.json"
+    spec_path.write_text(json.dumps(spec))
+
+    output_path = tmp_path / "my-api"
+    collection = import_openapi_spec(spec_path, output_path)
+
+    assert collection.path == output_path
+    assert len(collection.children) == 1
+    assert collection.children[0].path == output_path / "users"
+    assert len(collection.children[0].requests) == 1
+    assert collection.children[0].requests[0].path == output_path / "users/list-users.posting.yaml"
+
+
+def test_import_openapi_spec_into_existing_directory_no_overwrite(tmp_path: Path):
+    """Test that importing into an existing directory doesn't overwrite existing files."""
+    spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test API", "version": "1.0"},
+        "paths": {
+            "/users": {
+                "get": {
+                    "summary": "List Users",
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    spec_path = tmp_path / "openapi.json"
+    spec_path.write_text(json.dumps(spec))
+
+    output_path = tmp_path / "existing-api"
+    output_path.mkdir()
+    existing_file = output_path / "list-users.posting.yaml"
+    existing_file.write_text("existing content")
+
+    collection = import_openapi_spec(spec_path, output_path)
+
+    collection.save_to_disk(collection.path)
+
+    request_files = sorted(output_path.glob("list-users*.posting.yaml"))
+    request_file_names = [f.name for f in request_files]
+
+    assert "list-users.posting.yaml" in request_file_names
+    assert "list-users-01.posting.yaml" in request_file_names
+    assert existing_file.read_text() == "existing content"
+
+
+def test_import_openapi_spec_default_directory_slug_style(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Test that default output directory uses slug style."""
+    from posting import locations
+
+    def mock_default_collection_directory():
+        return tmp_path / "collections"
+
+    monkeypatch.setattr(
+        locations, "default_collection_directory", mock_default_collection_directory
+    )
+
+    spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Test API", "version": "1.0"},
+        "paths": {
+            "/users": {
+                "get": {
+                    "summary": "List Users",
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
+    spec_name = "My Awesome API Spec"
+    spec_path = tmp_path / f"{spec_name}.json"
+    spec_path.write_text(json.dumps(spec))
+
+    collection = import_openapi_spec(spec_path=spec_path, output_path=None)
+
+    expected_dir = tmp_path / "collections" / "my-awesome-api-spec"
+    assert collection.path == expected_dir
+    assert expected_dir.exists()
+    assert not (tmp_path / "collections" / spec_name).exists()

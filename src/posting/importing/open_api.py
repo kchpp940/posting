@@ -17,6 +17,7 @@ from openapi_pydantic import (
 )
 from pathlib import Path
 
+from rich.console import Console
 
 from posting.collection import (
     VALID_HTTP_METHODS,
@@ -32,9 +33,10 @@ from posting.collection import (
     RequestBody,
     RequestModel,
 )
-
-
-from rich.console import Console
+from posting.files import (
+    ImportPathAllocator,
+    InvalidNameError,
+)
 
 
 class OpenAPIModels(NamedTuple):
@@ -379,7 +381,10 @@ class JsonBodyGenerator:
             return obj
 
 
-def import_openapi_spec(spec_path: str | Path) -> Collection:
+def import_openapi_spec(
+    spec_path: str | Path,
+    output_path: str | Path | None = None,
+) -> Collection:
     console = Console()
     console.print(f"Importing OpenAPI spec from {spec_path!r}.")
 
@@ -403,9 +408,41 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
         else []
     ) or [{"url": ""}]
 
+    if output_path is not None:
+        collection_path = Path(output_path) if isinstance(output_path, str) else output_path
+        collection_path.mkdir(parents=True, exist_ok=True)
+        is_existing_directory = any(collection_path.iterdir())
+    else:
+        from posting.locations import default_collection_directory
+
+        default_dir = Path(default_collection_directory())
+        root_allocator = ImportPathAllocator(
+            root_directory=default_dir,
+            directory_naming_style="slug",
+            file_naming_style="slug",
+            check_disk=True,
+        )
+        try:
+            collection_path = root_allocator.allocate_directory(collection_name, default_dir)
+        except InvalidNameError:
+            collection_path = root_allocator.allocate_directory("collection", default_dir)
+            console.print(
+                f"Warning: Could not sanitize collection name {collection_name!r}, "
+                f"using {collection_path.name!r} instead.",
+                style="yellow",
+            )
+        is_existing_directory = False
+
+    allocator = ImportPathAllocator(
+        root_directory=collection_path,
+        directory_naming_style="slug",
+        file_naming_style="slug",
+        check_disk=is_existing_directory,
+    )
+
     main_collection = Collection(
-        path=spec_path.parent,
-        name=collection_name,
+        path=collection_path,
+        name=info.title or collection_name,
     )
     tag_collections: dict[str, Collection] = {}
 
@@ -423,7 +460,7 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
         variables = {**extract_server_variables(server), **security_variables}
         server_url = str(server.get("url", ""))
         env_filename = generate_unique_env_filename(collection_name, server_url)
-        env_file = create_env_file(spec_path.parent, env_filename, variables)
+        env_file = create_env_file(collection_path, env_filename, variables)
         console.print(
             f"Created environment file {str(env_file)!r} for server {server_url!r}."
         )
@@ -432,6 +469,8 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
     readme = generate_readme(spec_path, info, external_docs, servers, env_files)
     main_collection.readme = readme
 
+    total_imported = 0
+
     for path, path_item in (openapi.paths or {}).items():
         for method in path_item.model_fields_set:
             operation: Operation = getattr(path_item, method)
@@ -439,14 +478,16 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
             if method not in VALID_HTTP_METHODS:
                 continue
 
+            raw_name = operation.summary or f"{method} {path}"
+            request_description = operation.description or ""
+
             request = RequestModel(
-                name=operation.summary or path.strip("/"),
-                description=operation.description or "",
+                name=raw_name,
+                description=request_description,
                 method=method,
                 url=f"${{BASE_URL}}{path}",
             )
 
-            # Add auth
             for security in operation.security or []:
                 for scheme_name, _scopes in security.items():
                     if scheme := security_schemes.get(scheme_name):
@@ -462,29 +503,26 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
                 if param is not None
             ]
 
-            # Add query parameters
             for param in parameters:
                 if param.param_in == "query":
                     request.params.append(
                         QueryParam(
                             name=param.name,
-                            value="",  # Leave empty as it's just a template
+                            value="",
                             enabled=not param.deprecated,
                         )
                     )
 
-            # Add headers
             for param in parameters:
                 if param.param_in == "header":
                     request.headers.append(
                         Header(
                             name=param.name,
-                            value="",  # Leave empty as it's just a template
+                            value="",
                             enabled=not param.deprecated,
                         )
                     )
 
-            # Add request body if present
             request_body = resolve_request_body_ref(
                 operation.requestBody, openapi, models.Reference
             )
@@ -507,21 +545,63 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
                         form_data.append(FormItem(name=prop_name, value=""))
                     request.body = RequestBody(form_data=form_data)
 
+            target_collection = main_collection
+            target_path = collection_path
+
             if operation.summary and operation.tags:
                 tag = operation.tags[0]
                 tag_collection = tag_collections.get(tag)
                 if tag_collection is None:
-                    tag_collection = Collection(
-                        path=spec_path.parent,
-                        name=tag,
-                    )
-                    tag_collections[tag] = tag_collection
-                    main_collection.children.append(tag_collection)
-                tag_collection.requests.append(request)
-            else:
-                main_collection.requests.append(request)
+                    try:
+                        tag_path = allocator.allocate_directory(tag, collection_path)
+                    except InvalidNameError:
+                        console.print(
+                            f"Warning: Could not sanitize tag name {tag!r}, "
+                            f"placing request in root collection.",
+                            style="yellow",
+                        )
+                        allocator.skip_request(
+                            method=method,
+                            name=raw_name,
+                            reason=f"Invalid tag name: {tag!r}",
+                            path=path,
+                        )
+                        target_collection = main_collection
+                        target_path = collection_path
+                    else:
+                        tag_collection = Collection(
+                            path=tag_path,
+                            name=tag,
+                        )
+                        tag_collections[tag] = tag_collection
+                        main_collection.children.append(tag_collection)
 
-    console.print(f"Imported {len(main_collection.requests)} requests.")
+                if tag_collection is not None:
+                    target_collection = tag_collection
+                    target_path = tag_collection.path
+
+            try:
+                request_path = allocator.allocate_request_path(raw_name, method, target_path)
+                request.path = request_path
+                target_collection.requests.append(request)
+                total_imported += 1
+            except InvalidNameError as e:
+                allocator.skip_request(
+                    method=method,
+                    name=raw_name,
+                    reason=str(e),
+                    path=path,
+                )
+                console.print(
+                    f"Warning: Skipping {method} {path}: {e}",
+                    style="yellow",
+                )
+
+    console.print(f"Imported {total_imported} requests.")
+
+    if allocator.total_skipped > 0:
+        console.print(allocator.get_skipped_summary(), style="yellow")
+
     return main_collection
 
 

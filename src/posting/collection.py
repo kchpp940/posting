@@ -1,29 +1,17 @@
 from __future__ import annotations
-import shlex
 from functools import total_ordering
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
 from string import Template
 from typing import Any, Literal, get_args
 import httpx
-
-
-def _shell_quote(value: str) -> str:
-    """Quote a value for shell use.
-
-    Uses single quotes for values that don't contain single quotes,
-    falling back to shlex.quote for values with special characters.
-    This maintains compatibility with existing test expectations while
-    ensuring proper shell escaping.
-    """
-    if "'" not in value and "\\" not in value:
-        return f"'{value}'"
-    return shlex.quote(value)
 from pydantic import BaseModel, Field, HttpUrl
 import rich
 import os
 from textual import log
+
 from posting.auth import HttpxBearerTokenAuth
+from posting.files import ImportPathAllocator, InvalidNameError
 from posting.tuple_to_multidict import tuples_to_dict
 from posting.variables import SubstitutionError
 from posting.version import VERSION
@@ -129,8 +117,8 @@ class RequestBody(BaseModel):
     form_data: list[FormItem] | None = Field(default=None)
     """The form data of the request."""
 
-    is_multipart_form_data: bool = Field(default=False, exclude=True)
-    """Non-persistent flag to indicate multipart form data for curl export."""
+    content_type: str | None = Field(default=None, init=False)
+    """We may set an additional header if the content type is known."""
 
     def to_httpx_args(self) -> dict[str, Any]:
         httpx_args: dict[str, Any] = {}
@@ -335,31 +323,24 @@ class RequestModel(BaseModel):
             A string of the cURL command that can be used via the command line.
         """
         parts = ["curl"]
-
         if extra_args:
-            extra_parts = shlex.split(extra_args)
-            parts.extend(extra_parts)
+            parts.append(extra_args)
 
         if self.method != "GET":
             parts.append(f"-X {self.method}")
 
-        has_content_type = any(
-            h.name.lower() == "content-type" for h in self.headers if h.enabled
-        )
-
         for header in self.headers:
             if header.enabled:
-                header_value = f"{header.name}: {header.value}"
-                parts.append(f"-H {_shell_quote(header_value)}")
+                parts.append(f"-H '{header.name}: {header.value}'")
 
         parsed_url = urlparse(self.url)
-        existing_params = parse_qsl(parsed_url.query, keep_blank_values=True)
+        existing_params = parse_qsl(parsed_url.query)
         if self.params:
             for param in self.params:
                 if param.enabled:
                     existing_params.append((param.name, param.value))
 
-        new_query = urlencode(existing_params, doseq=True)
+        new_query = urlencode(existing_params)
         new_url = urlunparse(
             (
                 parsed_url.scheme,
@@ -372,50 +353,26 @@ class RequestModel(BaseModel):
         )
 
         if self.body and self.body.content:
-            parts.append(f"-d {_shell_quote(self.body.content)}")
+            parts.append(f"-d '{self.body.content}'")
 
         if self.body and self.body.form_data:
-            enabled_form_items = [
-                item for item in self.body.form_data if item.enabled
-            ]
-            if enabled_form_items:
-                # Priority: 1) is_multipart_form_data flag, 2) Content-Type header
-                is_multipart = self.body.is_multipart_form_data
-                if not is_multipart:
-                    content_type_header = next(
-                        (
-                            h.value
-                            for h in self.headers
-                            if h.enabled and h.name.lower() == "content-type"
-                        ),
-                        "",
-                    ).lower()
-                    is_multipart = "multipart/form-data" in content_type_header
-
-                if is_multipart:
-                    for item in enabled_form_items:
-                        form_entry = f"{item.name}={item.value}"
-                        parts.append(f"-F {_shell_quote(form_entry)}")
-                else:
-                    for item in enabled_form_items:
-                        form_entry = f"{item.name}={item.value}"
-                        parts.append(f"-d {_shell_quote(form_entry)}")
+            for item in self.body.form_data:
+                if item.enabled:
+                    parts.append(f"-d '{item.name}={item.value}'")
 
         if self.auth:
             if self.auth.type == "basic" and self.auth.basic:
-                auth_str = f"{self.auth.basic.username}:{self.auth.basic.password}"
-                parts.append(f"-u {_shell_quote(auth_str)}")
+                parts.append(
+                    f"-u '{self.auth.basic.username}:{self.auth.basic.password}'"
+                )
             elif self.auth.type == "digest" and self.auth.digest:
-                auth_str = f"{self.auth.digest.username}:{self.auth.digest.password}"
-                parts.append(f"--digest -u {_shell_quote(auth_str)}")
-            elif self.auth.type == "bearer_token" and self.auth.bearer_token:
-                auth_header = f"Authorization: Bearer {self.auth.bearer_token.token}"
-                parts.append(f"-H {_shell_quote(auth_header)}")
+                parts.append(
+                    f"--digest -u '{self.auth.digest.username}:{self.auth.digest.password}'"
+                )
 
         for cookie in self.cookies:
             if cookie.enabled:
-                cookie_str = f"{cookie.name}={cookie.value}"
-                parts.append(f"--cookie {_shell_quote(cookie_str)}")
+                parts.append(f"--cookie '{cookie.name}={cookie.value}'")
 
         if not self.options.follow_redirects:
             parts.append("--no-location")
@@ -423,14 +380,15 @@ class RequestModel(BaseModel):
         if not self.options.verify_ssl:
             parts.append("--insecure")
 
-        if self.options.timeout != 5.0:
+        if self.options.timeout != 5.0:  # Only add if not the default
             parts.append(f"--max-time {self.options.timeout}")
 
         if self.options.proxy_url:
-            parts.append(f"--proxy {_shell_quote(self.options.proxy_url)}")
+            parts.append(f"--proxy '{self.options.proxy_url}'")
 
-        parts.append(_shell_quote(new_url))
+        parts.append(f"'{new_url}'")
 
+        # Join with newlines for better readability, similar to other tools
         return " \\\n  ".join(parts)
 
     def __lt__(self, other: RequestModel) -> bool:
@@ -584,12 +542,38 @@ class Collection(BaseModel):
 
     def save_to_disk(self, path: Path) -> None:
         """Save the collection to a directory on disk."""
+        path.mkdir(parents=True, exist_ok=True)
+
         if self.readme:
             readme_path = path / "README.md"
             readme_path.write_text(self.readme)
             rich.print(f"Saved collection README to {str(readme_path)!r}.")
+
+        allocator = ImportPathAllocator(
+            root_directory=path,
+            directory_naming_style="slug",
+            file_naming_style="slug",
+            check_disk=True,
+        )
+
         for request in self.requests:
-            request.save_to_disk(path / f"{request.name}.posting.yaml")
+            if request.path and request.path.parent == path:
+                save_path = request.path
+            else:
+                try:
+                    save_path = allocator.allocate_request_path(
+                        request.name, request.method, path
+                    )
+                except InvalidNameError as e:
+                    rich.print(
+                        f"Warning: Skipping {request.method} {request.name}: {e}",
+                        style="yellow",
+                    )
+                    continue
+
+            request.path = save_path
+            request.save_to_disk(save_path)
+
         for child in self.children:
             child.save_to_disk(path / child.name)
 

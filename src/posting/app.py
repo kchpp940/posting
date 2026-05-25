@@ -914,18 +914,17 @@ class MainScreen(Screen[None]):
 
         request_editor_args = self.request_editor.to_request_model_args()
         headers = self.headers_table.to_model()
-        if request_editor_args.get("body"):
+        if request_body := request_editor_args.get("body"):
             header_names_lower = {header.name.lower(): header for header in headers}
             # Don't add the content type header if the user has explicitly set it.
-            content_type_header = request_editor_args.get("content_type_header")
             if (
-                content_type_header is not None
+                request_body.content_type is not None
                 and "content-type" not in header_names_lower
             ):
                 headers.append(
                     Header(
                         name="content-type",
-                        value=content_type_header,
+                        value=request_body.content_type,
                     )
                 )
         return RequestModel(
