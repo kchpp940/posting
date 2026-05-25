@@ -33,17 +33,6 @@ def get_variables() -> dict[str, object]:
     return VARIABLES.get()
 
 
-def clear_variable_caches() -> None:
-    """Clear all variable-related LRU caches.
-
-    This should be called whenever the environment variables change to ensure
-    that all cached variable parsing results are invalidated.
-    """
-    find_variables.cache_clear()
-    variable_range_at_cursor.cache_clear()
-    extract_variable_name.cache_clear()
-
-
 def load_variables(
     environment_files: tuple[Path, ...],
     use_host_environment: bool,
@@ -78,7 +67,6 @@ def load_variables(
         variables = {**variables, **host_env_variables}
 
     VARIABLES.set(variables)
-    clear_variable_caches()
     return variables
 
 
@@ -92,7 +80,6 @@ def update_variables(new_variables: dict[str, object]) -> None:
         new_variables: A dictionary containing the new variables to update or add.
     """
     VARIABLES.update(new_variables)
-    clear_variable_caches()
 
 
 @lru_cache()

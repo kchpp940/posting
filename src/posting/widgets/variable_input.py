@@ -43,11 +43,6 @@ Press `tab` to both insert *and* shift focus.
             target=self,
         )
         self.screen.mount(self.auto_complete)
-        self.app.env_changed_signal.subscribe(self, self.on_env_changed)
-
-    def on_env_changed(self, _: None) -> None:
-        """Handle environment variable changes by refreshing the highlight."""
-        self.refresh()
 
     def on_theme_change(self, theme: Theme) -> None:
         """Callback which fires when the app-level theme changes in order

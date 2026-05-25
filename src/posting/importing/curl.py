@@ -1,9 +1,10 @@
 import argparse
 import base64
 from datetime import datetime
+import re
 import shlex
 from typing import cast
-from urllib.parse import ParseResult, parse_qsl, urlparse
+from urllib.parse import ParseResult, parse_qsl, urlparse, unquote_plus
 import itertools
 
 from posting.collection import (
@@ -37,12 +38,15 @@ class CurlImport:
         if curl_command.strip().startswith("curl "):
             curl_command = curl_command.strip()[5:]
 
-        # Replace line breaks and `\`. If we don't do this, argparse can crash when pasting requests from chrome
+        # Replace line continuation backslashes followed by newlines with spaces.
+        # We only remove the line continuation pattern, not all backslashes,
+        # to preserve backslashes in data (e.g., JSON escape sequences).
         curl_command = curl_command.replace("\\\n", " ")
-        curl_command = curl_command.replace("\\", " ")
+        curl_command = curl_command.replace("\\\r\n", " ")
 
-        # Split the command string into tokens
-        tokens = shlex.split(curl_command)
+        # Split the command string into tokens using shlex, which properly
+        # handles quoted strings and escape sequences.
+        tokens = shlex.split(curl_command, posix=True)
         parser = argparse.ArgumentParser()
         # Define the arguments to parse
         parser.add_argument("-X", "--request", help="Specify request command to use")
@@ -127,25 +131,24 @@ class CurlImport:
                 # Default content type for -d is application/x-www-form-urlencoded
                 self.is_form_data = True
 
-        # Store raw data, simply join
-        datas = list(
-            filter(
-                None,
-                [
-                    args.data,
-                    args.data_raw,
-                    args.data_binary and [args.data_binary],
-                    args.data_urlencode,
-                ],
-            )
-        )
-        self.data = "&".join(itertools.chain(*datas)) if datas else None
+        # Collect data from various sources
+        data_parts: list[str] = []
+        if args.data:
+            data_parts.extend(args.data)
+        if args.data_raw:
+            data_parts.extend(args.data_raw)
+        if args.data_binary:
+            data_parts.append(args.data_binary)
+        if args.data_urlencode:
+            data_parts.extend(args.data_urlencode)
+
+        self.data = "&".join(data_parts) if data_parts else None
 
         # Parse data into key-value pairs if it is form data
         if self.is_form_data and self.data:
             self.data_pairs = self.parse_data(self.data)
         else:
-            self.data_pairs = []  # Not form data, so no key-value pairs
+            self.data_pairs = []
 
         # Parse form data into key-value pairs
         if args.form:
@@ -260,12 +263,13 @@ class CurlImport:
 
     def to_request_model(self) -> RequestModel:
         """Convert the parsed curl command into a RequestModel."""
-        # Parse URL and extract query parameters
+        # Parse URL and extract query parameters, keeping blank values and
+        # preserving duplicate parameter keys.
         parsed_url: ParseResult = urlparse(self.url)
         base_url = f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}"
         query_params = [
             QueryParam(name=name, value=value)
-            for name, value in parse_qsl(parsed_url.query)
+            for name, value in parse_qsl(parsed_url.query, keep_blank_values=True)
         ]
 
         # Extract auth and get remaining headers
@@ -274,16 +278,31 @@ class CurlImport:
         # Build the request body if one exists
         body: RequestBody | None = None
         if self.data or self.form:
-            if self.is_form_data:
-                # Use form data pairs from either -F or -d
-                form_data = self.data_pairs
+            if self.is_multipart_data:
+                form_data = self.form
                 body = RequestBody(
                     form_data=[
                         FormItem(name=name, value=value) for name, value in form_data
-                    ]
+                    ],
+                    is_multipart_form_data=True,
                 )
+            elif self.is_form_data:
+                # Check if data actually looks like form data (key=value pairs)
+                # If all pairs have empty values and the data doesn't contain '&' or '=',
+                # it's probably not form data - treat it as raw content
+                has_valid_form_pairs = any(
+                    "=" in pair or value for pair, value in self.data_pairs
+                )
+                if has_valid_form_pairs:
+                    form_data = self.data_pairs
+                    body = RequestBody(
+                        form_data=[
+                            FormItem(name=name, value=value) for name, value in form_data
+                        ]
+                    )
+                else:
+                    body = RequestBody(content=self.data)
             else:
-                # Raw body content
                 body = RequestBody(content=self.data)
 
         # Convert remaining headers to Header objects

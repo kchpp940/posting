@@ -64,7 +64,6 @@ def load_env_file(
     )
     update_variables(app.session_env)
     app.env_changed_signal.publish(None)
-    app.restart_environment_watcher()
     app.notify(f"Loaded environment from: {resolved_path}")
     return True
 

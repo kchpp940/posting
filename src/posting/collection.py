@@ -1,10 +1,24 @@
 from __future__ import annotations
+import shlex
 from functools import total_ordering
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
 from string import Template
 from typing import Any, Literal, get_args
 import httpx
+
+
+def _shell_quote(value: str) -> str:
+    """Quote a value for shell use.
+
+    Uses single quotes for values that don't contain single quotes,
+    falling back to shlex.quote for values with special characters.
+    This maintains compatibility with existing test expectations while
+    ensuring proper shell escaping.
+    """
+    if "'" not in value and "\\" not in value:
+        return f"'{value}'"
+    return shlex.quote(value)
 from pydantic import BaseModel, Field, HttpUrl
 import rich
 import os
@@ -115,8 +129,8 @@ class RequestBody(BaseModel):
     form_data: list[FormItem] | None = Field(default=None)
     """The form data of the request."""
 
-    content_type: str | None = Field(default=None, init=False)
-    """We may set an additional header if the content type is known."""
+    is_multipart_form_data: bool = Field(default=False, exclude=True)
+    """Non-persistent flag to indicate multipart form data for curl export."""
 
     def to_httpx_args(self) -> dict[str, Any]:
         httpx_args: dict[str, Any] = {}
@@ -321,24 +335,31 @@ class RequestModel(BaseModel):
             A string of the cURL command that can be used via the command line.
         """
         parts = ["curl"]
+
         if extra_args:
-            parts.append(extra_args)
+            extra_parts = shlex.split(extra_args)
+            parts.extend(extra_parts)
 
         if self.method != "GET":
             parts.append(f"-X {self.method}")
 
+        has_content_type = any(
+            h.name.lower() == "content-type" for h in self.headers if h.enabled
+        )
+
         for header in self.headers:
             if header.enabled:
-                parts.append(f"-H '{header.name}: {header.value}'")
+                header_value = f"{header.name}: {header.value}"
+                parts.append(f"-H {_shell_quote(header_value)}")
 
         parsed_url = urlparse(self.url)
-        existing_params = parse_qsl(parsed_url.query)
+        existing_params = parse_qsl(parsed_url.query, keep_blank_values=True)
         if self.params:
             for param in self.params:
                 if param.enabled:
                     existing_params.append((param.name, param.value))
 
-        new_query = urlencode(existing_params)
+        new_query = urlencode(existing_params, doseq=True)
         new_url = urlunparse(
             (
                 parsed_url.scheme,
@@ -351,26 +372,50 @@ class RequestModel(BaseModel):
         )
 
         if self.body and self.body.content:
-            parts.append(f"-d '{self.body.content}'")
+            parts.append(f"-d {_shell_quote(self.body.content)}")
 
         if self.body and self.body.form_data:
-            for item in self.body.form_data:
-                if item.enabled:
-                    parts.append(f"-d '{item.name}={item.value}'")
+            enabled_form_items = [
+                item for item in self.body.form_data if item.enabled
+            ]
+            if enabled_form_items:
+                # Priority: 1) is_multipart_form_data flag, 2) Content-Type header
+                is_multipart = self.body.is_multipart_form_data
+                if not is_multipart:
+                    content_type_header = next(
+                        (
+                            h.value
+                            for h in self.headers
+                            if h.enabled and h.name.lower() == "content-type"
+                        ),
+                        "",
+                    ).lower()
+                    is_multipart = "multipart/form-data" in content_type_header
+
+                if is_multipart:
+                    for item in enabled_form_items:
+                        form_entry = f"{item.name}={item.value}"
+                        parts.append(f"-F {_shell_quote(form_entry)}")
+                else:
+                    for item in enabled_form_items:
+                        form_entry = f"{item.name}={item.value}"
+                        parts.append(f"-d {_shell_quote(form_entry)}")
 
         if self.auth:
             if self.auth.type == "basic" and self.auth.basic:
-                parts.append(
-                    f"-u '{self.auth.basic.username}:{self.auth.basic.password}'"
-                )
+                auth_str = f"{self.auth.basic.username}:{self.auth.basic.password}"
+                parts.append(f"-u {_shell_quote(auth_str)}")
             elif self.auth.type == "digest" and self.auth.digest:
-                parts.append(
-                    f"--digest -u '{self.auth.digest.username}:{self.auth.digest.password}'"
-                )
+                auth_str = f"{self.auth.digest.username}:{self.auth.digest.password}"
+                parts.append(f"--digest -u {_shell_quote(auth_str)}")
+            elif self.auth.type == "bearer_token" and self.auth.bearer_token:
+                auth_header = f"Authorization: Bearer {self.auth.bearer_token.token}"
+                parts.append(f"-H {_shell_quote(auth_header)}")
 
         for cookie in self.cookies:
             if cookie.enabled:
-                parts.append(f"--cookie '{cookie.name}={cookie.value}'")
+                cookie_str = f"{cookie.name}={cookie.value}"
+                parts.append(f"--cookie {_shell_quote(cookie_str)}")
 
         if not self.options.follow_redirects:
             parts.append("--no-location")
@@ -378,15 +423,14 @@ class RequestModel(BaseModel):
         if not self.options.verify_ssl:
             parts.append("--insecure")
 
-        if self.options.timeout != 5.0:  # Only add if not the default
+        if self.options.timeout != 5.0:
             parts.append(f"--max-time {self.options.timeout}")
 
         if self.options.proxy_url:
-            parts.append(f"--proxy '{self.options.proxy_url}'")
+            parts.append(f"--proxy {_shell_quote(self.options.proxy_url)}")
 
-        parts.append(f"'{new_url}'")
+        parts.append(_shell_quote(new_url))
 
-        # Join with newlines for better readability, similar to other tools
         return " \\\n  ".join(parts)
 
     def __lt__(self, other: RequestModel) -> bool:
