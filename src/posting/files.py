@@ -1,7 +1,12 @@
 from pathlib import Path
 
-from posting.save_request import FILE_SUFFIX
-
+from posting.save_request import (
+    FILE_SUFFIX,
+    FILE_SUFFIXES,
+    REQUEST_FILE_GLOBS,
+    get_request_file_suffix,
+    is_request_file,
+)
 
 import os
 import re
@@ -60,72 +65,90 @@ def is_valid_filename(filename: str) -> bool:
 
 
 def get_request_file_stem_and_suffix(file_name: str) -> tuple[str, str]:
-    if file_name.endswith(FILE_SUFFIX) or file_name.endswith("posting.yml"):
-        file_name_parts = file_name.split(".")
-        file_suffix = ".".join(file_name_parts[-2:])
-        file_stem = ".".join(file_name_parts[:-2])
-    else:
+    """Parse a request filename into its stem and suffix parts.
+
+    Args:
+        file_name: The filename to parse.
+
+    Returns:
+        A tuple of (stem, suffix) where suffix is either .posting.yaml or .posting.yml.
+
+    Raises:
+        ValueError: If the filename is not a request file.
+    """
+    if not is_request_file(file_name):
         raise ValueError(f"Not a request file: {file_name}")
-    return file_stem, file_suffix
+
+    suffix = get_request_file_suffix(file_name)
+    stem = file_name[: -len(suffix)]
+    return stem, suffix
 
 
 def request_file_exists(file_name: str, parent_directory: Path) -> bool:
     """Return True if a file with the same stem exists in the given parent directory, otherwise False.
 
     Args:
-        file_name (str): The name of the file to check for.
-        parent_directory (Path): The parent directory to check in.
+        file_name: The name of the file to check for.
+        parent_directory: The parent directory to check in.
 
     Returns:
         bool: True if a file with the same stem exists in the given parent directory, otherwise False.
     """
+    if not is_request_file(file_name):
+        return False
+
+    if not parent_directory.exists():
+        return False
+
+    file_stem, _ = get_request_file_stem_and_suffix(file_name)
+
     for path in parent_directory.iterdir():
-        if not path.name.endswith(FILE_SUFFIX) or path.name.endswith("posting.yml"):
+        if not is_request_file(path.name):
             continue
 
-        stem = path.stem
-        i = stem.rfind(".")
-        if 0 < i < len(stem) - 1:
-            name = stem[:i]
-            file_stem, _ = get_request_file_stem_and_suffix(file_name)
-            if name == file_stem:
-                return True
-        else:
-            continue
+        stem, _ = get_request_file_stem_and_suffix(path.name)
+        if stem == file_stem:
+            return True
 
     return False
 
 
 def get_unique_request_filename(file_name: str, parent_directory: Path) -> str:
-    """
-    Generate a unique filename by appending a number if the file already exists.
+    """Generate a unique filename by appending a number if the file already exists.
+
+    Preserves the original file suffix (.posting.yaml or .posting.yml) if it was
+    explicitly provided by the user.
 
     Args:
-        file_name (str): The original filename.
-        parent_directory (Path): The directory where the file will be saved.
+        file_name: The original filename.
+        parent_directory: The directory where the file will be saved.
 
     Returns:
-        str: A unique filename with a number appended if necessary.
+        A unique filename with a number appended if necessary.
     """
+    if not is_request_file(file_name):
+        return file_name
+
+    if not parent_directory.exists():
+        return file_name
+
     if not request_file_exists(file_name, parent_directory):
         return file_name
 
-    file_stem, _ = get_request_file_stem_and_suffix(file_name)
+    file_stem, original_suffix = get_request_file_stem_and_suffix(file_name)
 
-    # Check for existing numbered files to determine pad width and next number
-    existing_files = set(parent_directory.glob(f"{file_stem}*posting.yaml")) | set(
-        parent_directory.glob(f"{file_stem}*posting.yml")
-    )
-    existing_file_names = {f.name for f in existing_files}
+    existing_files: set[Path] = set()
+    for glob_pattern in REQUEST_FILE_GLOBS:
+        existing_files.update(parent_directory.glob(f"{file_stem}*{glob_pattern}"))
 
-    # Keep checking candidate file names until we find a unique one.
     candidate_name = file_name
-    while candidate_name in existing_file_names:
-        # get the highest number
+    while True:
+        if not request_file_exists(candidate_name, parent_directory):
+            break
+
         try:
             candidate_stem, _ = get_request_file_stem_and_suffix(candidate_name)
         except ValueError:
-            # Not a request file.
             continue
 
         split_candidate_stem = candidate_stem.rsplit("-", 1)
@@ -141,6 +164,6 @@ def get_unique_request_filename(file_name: str, parent_directory: Path) -> str:
             number = 0
 
         number = int(number) + 1
-        candidate_name = f"{file_stem}-{number:0{width}d}.posting.yaml"
+        candidate_name = f"{file_stem}-{number:0{width}d}{original_suffix}"
 
     return candidate_name

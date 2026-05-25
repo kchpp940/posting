@@ -14,6 +14,13 @@ from posting.tuple_to_multidict import tuples_to_dict
 from posting.variables import SubstitutionError
 from posting.version import VERSION
 from posting.yaml import dump, load, Loader
+from posting.files import get_unique_request_filename
+from posting.save_request import (
+    FILE_SUFFIX,
+    REQUEST_FILE_GLOBS,
+    get_request_file_suffix,
+    is_request_file,
+)
 from posting.urls import ensure_protocol, substitute_path_params
 
 HttpRequestMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
@@ -479,10 +486,10 @@ class Collection(BaseModel):
 
     @classmethod
     def from_directory(cls, directory: str) -> Collection:
-        """Load all request models into a tree structure from a directory containing .posting.yaml files.
+        """Load all request models into a tree structure from a directory containing .posting.yaml and .posting.yml files.
 
         Args:
-            directory_path: The path to the directory containing .posting.yaml files.
+            directory_path: The path to the directory containing .posting.yaml and .posting.yml files.
 
         Returns:
             Collection: The root collection containing all loaded requests and subcollections.
@@ -493,7 +500,9 @@ class Collection(BaseModel):
             directory_path = Path.cwd()
             directory = str(directory_path)
 
-        request_files = directory_path.rglob("*.posting.yaml")
+        request_files: list[Path] = []
+        for glob_pattern in REQUEST_FILE_GLOBS:
+            request_files.extend(directory_path.rglob(glob_pattern))
         collection_name = directory_path.name
         root_collection = Collection(name=collection_name, path=directory_path)
 
@@ -545,7 +554,18 @@ class Collection(BaseModel):
             readme_path.write_text(self.readme)
             rich.print(f"Saved collection README to {str(readme_path)!r}.")
         for request in self.requests:
-            request.save_to_disk(path / f"{request.name}.posting.yaml")
+            # If the request already has a path with a valid suffix, preserve it.
+            if request.path and is_request_file(request.path.name):
+                suffix = get_request_file_suffix(request.path.name)
+                base_name = request.path.name[: -len(suffix)]
+            else:
+                base_name = request.name
+                suffix = FILE_SUFFIX
+
+            request_filename = f"{base_name}{suffix}"
+            request_filename = get_unique_request_filename(request_filename, path)
+            request.path = path / request_filename
+            request.save_to_disk(request.path)
         for child in self.children:
             child.save_to_disk(path / child.name)
 

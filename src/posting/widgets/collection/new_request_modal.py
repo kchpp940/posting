@@ -8,9 +8,19 @@ from textual.screen import ModalScreen
 from textual.validation import Length, ValidationResult, Validator
 from textual.widgets import Button, Footer, Input, Label
 from textual.widgets.tree import TreeNode
-from posting.files import is_valid_filename, request_file_exists
+from posting.files import (
+    is_valid_filename,
+    request_file_exists,
+    get_unique_request_filename,
+)
 
-from posting.save_request import FILE_SUFFIX, generate_request_filename
+from posting.save_request import (
+    FILE_SUFFIX,
+    FILE_SUFFIXES,
+    generate_request_filename,
+    get_request_file_suffix,
+    is_request_file,
+)
 from posting.widgets.input import PostingInput
 from posting.widgets.text_area import PostingTextArea
 
@@ -34,11 +44,20 @@ class NewRequestData:
 
 class FileNameValidator(Validator):
     def validate(self, value: str) -> ValidationResult:
-        return (
-            self.success()
-            if is_valid_filename(value)
-            else self.failure("Invalid file name")
-        )
+        if not value:
+            return self.success()
+
+        name_to_check = value
+        if is_request_file(value):
+            suffix = get_request_file_suffix(value)
+            name_to_check = value[: -len(suffix)]
+            if not name_to_check:
+                return self.failure("File name cannot be empty")
+
+        if not is_valid_filename(name_to_check):
+            return self.failure("Invalid file name")
+
+        return self.success()
 
 
 class DirectoryValidator(Validator):
@@ -161,7 +180,7 @@ class NewRequestModal(ModalScreen[NewRequestData | None]):
                 # the file name input blank.
                 filename_input.valid_empty = True
                 yield filename_input
-                yield Label(".posting.yaml", id="file-suffix-label")
+                yield Label(".posting.yaml/.posting.yml", id="file-suffix-label")
 
             yield Label("Description [dim]optional[/]")
             yield PostingTextArea(
@@ -187,6 +206,9 @@ class NewRequestModal(ModalScreen[NewRequestData | None]):
 
         yield Footer(show_command_palette=False)
 
+    def on_mount(self) -> None:
+        self._update_suffix_label()
+
     def action_close_screen(self) -> None:
         self.dismiss(None)
 
@@ -204,6 +226,21 @@ class NewRequestModal(ModalScreen[NewRequestData | None]):
         file_name_input.placeholder = self._generated_filename
         file_name_input.cursor_position = len(self._generated_filename)
         file_name_input.refresh()
+        self._update_suffix_label()
+
+    @on(Input.Changed, selector="#file-name-input")
+    def on_file_name_changed(self, event: Input.Changed) -> None:
+        """When the file name changes, update the suffix label visibility."""
+        self._update_suffix_label()
+
+    def _update_suffix_label(self) -> None:
+        """Hide the suffix label if the user has already typed a valid suffix."""
+        suffix_label = self.query_one("#file-suffix-label", Label)
+        file_name = self.file_name_input.value
+        if file_name and is_request_file(file_name):
+            suffix_label.display = "none"
+        else:
+            suffix_label.display = "block"
 
     @on(Input.Submitted)
     @on(Button.Pressed, selector="#create-button")
@@ -269,7 +306,7 @@ class NewRequestModal(ModalScreen[NewRequestData | None]):
         generated_filename = self._generated_filename
         if not file_name:
             file_name = generated_filename + FILE_SUFFIX
-        else:
+        elif not is_request_file(file_name):
             file_name += FILE_SUFFIX
 
         if not title:
@@ -282,11 +319,15 @@ class NewRequestModal(ModalScreen[NewRequestData | None]):
             )
             if parent_path is not None:
                 if request_file_exists(file_name, parent_path):
-                    self.notify(
-                        "A request with this name already exists.",
-                        severity="error",
+                    unique_name = get_unique_request_filename(
+                        file_name, parent_path
                     )
-                    return
+                    self.notify(
+                        f"A request with this name already exists. Using {unique_name!r} instead.",
+                        severity="warning",
+                        timeout=5,
+                    )
+                    file_name = unique_name
 
         self.dismiss(
             NewRequestData(
