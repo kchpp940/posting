@@ -9,7 +9,6 @@ from posting.collection import (
     Options,
     RequestBody,
 )
-from posting.request_export import to_curl
 
 
 @pytest.fixture
@@ -27,7 +26,7 @@ def test_simple_get_request():
     )
 
     expected = "curl \\\n  'https://example.com/api'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_post_request_with_body():
@@ -40,7 +39,7 @@ def test_post_request_with_body():
     )
 
     expected = 'curl \\\n  -X POST \\\n  -d \'{"name": "John Doe", "email": "john@example.com"}\' \\\n  \'https://example.com/api/users\''
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_headers():
@@ -57,7 +56,7 @@ def test_request_with_headers():
     )
 
     expected = "curl \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: Bearer token123' \\\n  'https://example.com/api'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_query_params():
@@ -74,7 +73,7 @@ def test_request_with_query_params():
     )
 
     expected = "curl \\\n  'https://example.com/api/search?q=test+query&page=1'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_existing_query_params():
@@ -92,7 +91,7 @@ def test_request_with_existing_query_params():
     expected = (
         "curl \\\n  'https://example.com/api/search?existing=value&q=test+query&page=1'"
     )
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_url_fragment():
@@ -105,7 +104,7 @@ def test_request_with_url_fragment():
     )
 
     expected = "curl \\\n  'https://example.com/api/docs?version=1.0#section1'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_basic_auth():
@@ -120,7 +119,7 @@ def test_request_with_basic_auth():
     expected = (
         "curl \\\n  -u 'username:password' \\\n  'https://example.com/api/secure'"
     )
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_digest_auth():
@@ -133,7 +132,7 @@ def test_request_with_digest_auth():
     )
 
     expected = "curl \\\n  --digest -u 'username:password' \\\n  'https://example.com/api/secure'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_cookies():
@@ -150,7 +149,7 @@ def test_request_with_cookies():
     )
 
     expected = "curl \\\n  --cookie 'session=abc123' \\\n  --cookie 'preference=dark-mode' \\\n  'https://example.com/api'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_form_data():
@@ -169,7 +168,7 @@ def test_request_with_form_data():
     )
 
     expected = "curl \\\n  -X POST \\\n  -d 'name=John Doe' \\\n  -d 'email=john@example.com' \\\n  'https://example.com/api/form'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_request_with_options():
@@ -187,7 +186,7 @@ def test_request_with_options():
     )
 
     expected = "curl \\\n  --no-location \\\n  --insecure \\\n  --max-time 10.0 \\\n  --proxy 'http://proxy.example.com:8080' \\\n  'https://example.com/api'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_complex_request():
@@ -211,7 +210,7 @@ def test_complex_request():
     )
 
     expected = "curl \\\n  -X POST \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: Bearer token123' \\\n  -d '{\"name\": \"John Doe\", \"email\": \"john@example.com\"}' \\\n  -u 'username:password' \\\n  --cookie 'session=abc123' \\\n  --insecure \\\n  'https://example.com/api/users?existing=value&q=test+query&page=1#section'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected
 
 
 def test_special_characters_in_url_and_params():
@@ -227,4 +226,4 @@ def test_special_characters_in_url_and_params():
     )
 
     expected = "curl \\\n  'https://example.com/api/search?q=special+chars%3A+%21%40%23%24%25%5E%26%2A%28%29&filter=name%3DJohn+Doe'"
-    assert to_curl(request) == expected
+    assert request.to_curl() == expected

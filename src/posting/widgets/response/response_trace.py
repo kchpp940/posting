@@ -1,33 +1,11 @@
-import time
-from typing import Any, Literal
+from typing import Any
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
+from textual.css.query import NoMatches
 from textual.widgets import Label
 
-
-Event = Literal[
-    "connection.connect_tcp.started",
-    "connection.connect_tcp.complete",
-    "connection.connect_tcp.failed",
-    "connection.connect_unix_socket.started",
-    "connection.connect_unix_socket.complete",
-    "connection.connect_unix_socket.failed",
-    "connection.start_tls.started",
-    "connection.start_tls.complete",
-    "connection.start_tls.failed",
-    "http11.send_request_headers.started",
-    "http11.send_request_headers.complete",
-    "http11.send_request_headers.failed",
-    "http11.send_request_body.started",
-    "http11.send_request_body.complete",
-    "http11.send_request_body.failed",
-    "http11.receive_response_body.started",
-    "http11.receive_response_body.complete",
-    "http11.receive_response_body.failed",
-    "http11.response_closed.started",
-    "http11.response_closed.complete",
-    "http11.response_closed.failed",
-]
+from posting.widgets.response.response_area import ResponseArea
+from posting.widgets.response.response_state import ResponseState
 
 
 class ResponseTrace(VerticalScroll):
@@ -39,20 +17,19 @@ class ResponseTrace(VerticalScroll):
 
     def __init__(
         self,
-        name: str | None = None,
-        id: str | None = None,
-        classes: str | None = None,
-        disabled: bool = False,
+        *args: Any,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(name=name, id=id, classes=classes, disabled=disabled)
-        self.events: dict[str, dict[str, float]] = {}
+        super().__init__(*args, **kwargs)
+        self._current_events: dict[str, dict[str, float]] = {}
 
     def compose(self) -> ComposeResult:
         self.can_focus = False
-        if len(self.events) == 0:
+        events = self._current_events
+        if len(events) == 0:
             yield Label("Send a request to view the trace.")
         else:
-            for event_name, status_times in self.events.items():
+            for event_name, status_times in events.items():
                 if "completed" in status_times:
                     duration_ns = status_times["completed"] - status_times["started"]
                     duration_ms = duration_ns / 1000000
@@ -64,20 +41,16 @@ class ResponseTrace(VerticalScroll):
                 else:
                     yield Label(f"[b]{event_name}[/b]: [yellow]waiting[/yellow]")
 
-    async def log_event(self, event_name: Event, info: dict[str, Any]) -> None:
-        event_name, status = event_name.rsplit(".", maxsplit=1)
-        events = self.events
-        match status:
-            case "started":
-                events[event_name] = {"started": time.perf_counter_ns()}
-            case "complete":
-                events[event_name]["completed"] = time.perf_counter_ns()
-            case "failed":
-                events[event_name]["failed"] = time.perf_counter_ns()
-            case _:
-                pass
+    def on_mount(self) -> None:
+        try:
+            response_area = self.query_ancestor(ResponseArea)
+            response_area.watch(
+                response_area, "response_state", self._on_response_state_changed
+            )
+            self._on_response_state_changed(response_area.response_state)
+        except NoMatches:
+            pass
 
-        await self.recompose()
-
-    def trace_complete(self) -> None:
-        self.events = {}
+    def _on_response_state_changed(self, state: ResponseState) -> None:
+        self._current_events = state.trace_events
+        self.app.call_next(self.recompose)

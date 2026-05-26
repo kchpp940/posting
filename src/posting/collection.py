@@ -1,13 +1,20 @@
 from __future__ import annotations
 from functools import total_ordering
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
-from typing import Literal, get_args
+from string import Template
+from typing import Any, Literal, get_args
+import httpx
 from pydantic import BaseModel, Field, HttpUrl
 import rich
 import os
 from textual import log
+from posting.auth import HttpxBearerTokenAuth
+from posting.tuple_to_multidict import tuples_to_dict
+from posting.variables import SubstitutionError
 from posting.version import VERSION
 from posting.yaml import dump, load, Loader
+from posting.urls import ensure_protocol, substitute_path_params
 
 HttpRequestMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 VALID_HTTP_METHODS = get_args(HttpRequestMethod)
@@ -18,6 +25,18 @@ class Auth(BaseModel):
     basic: BasicAuth | None = Field(default=None)
     digest: DigestAuth | None = Field(default=None)
     bearer_token: BearerTokenAuth | None = Field(default=None)
+
+    def to_httpx_auth(self) -> httpx.Auth | None:
+        if self.type == "basic":
+            assert self.basic is not None
+            return httpx.BasicAuth(self.basic.username, self.basic.password)
+        elif self.type == "digest":
+            assert self.digest is not None
+            return httpx.DigestAuth(self.digest.username, self.digest.password)
+        elif self.type == "bearer_token":
+            assert self.bearer_token is not None
+            return HttpxBearerTokenAuth(self.bearer_token.token)
+        return None
 
     @classmethod
     def basic_auth(cls, username: str, password: str) -> Auth:
@@ -76,6 +95,10 @@ class Cookie(BaseModel):
     value: str
     enabled: bool = Field(default=True)
 
+    @classmethod
+    def from_httpx(cls, cookies: httpx.Cookies) -> list[Cookie]:
+        return [Cookie(name=name, value=value) for name, value in cookies.items()]
+
 
 class Options(BaseModel):
     follow_redirects: bool = Field(default=True)
@@ -94,6 +117,17 @@ class RequestBody(BaseModel):
 
     content_type: str | None = Field(default=None, init=False)
     """We may set an additional header if the content type is known."""
+
+    def to_httpx_args(self) -> dict[str, Any]:
+        httpx_args: dict[str, Any] = {}
+        if self.content:
+            httpx_args["content"] = self.content
+        if self.form_data:
+            # Ensure we don't delete duplicate keys
+            httpx_args["data"] = tuples_to_dict(
+                [(item.name, item.value) for item in self.form_data if item.enabled]
+            )
+        return httpx_args
 
 
 def request_sort_key(request: RequestModel) -> tuple[int, str]:
@@ -168,6 +202,95 @@ class RequestModel(BaseModel):
     options: Options = Field(default_factory=Options)
     """The options for the request."""
 
+    examples: list[ExampleResponse] = Field(default_factory=list)
+    """Saved example responses for this request."""
+
+    def apply_template(self, variables: dict[str, Any]) -> None:
+        """Apply the template to the request model."""
+        try:
+            # Resolve variables in path parameter values
+            if self.path_params:
+                for param in self.path_params:
+                    template = Template(param.value)
+                    param.value = template.substitute(variables)
+
+            # Resolve variables in URL and other fields
+            template = Template(self.url)
+            self.url = template.substitute(variables)
+
+            template = Template(self.description)
+            self.description = template.substitute(variables)
+            template = Template(self.options.proxy_url)
+            self.options.proxy_url = template.substitute(variables)
+
+            if self.body:
+                if self.body.content:
+                    template = Template(self.body.content)
+                    self.body.content = template.substitute(variables)
+                if self.body.form_data:
+                    for item in self.body.form_data:
+                        template = Template(item.name)
+                        item.name = template.substitute(variables)
+                        template = Template(item.value)
+                        item.value = template.substitute(variables)
+
+            for header in self.headers:
+                template = Template(header.name)
+                header.name = template.substitute(variables)
+                template = Template(header.value)
+                header.value = template.substitute(variables)
+            for param in self.params:
+                template = Template(param.name)
+                param.name = template.substitute(variables)
+                template = Template(param.value)
+                param.value = template.substitute(variables)
+
+            if self.auth is not None:
+                if self.auth.basic is not None:
+                    template = Template(self.auth.basic.username)
+                    self.auth.basic.username = template.substitute(variables)
+                    template = Template(self.auth.basic.password)
+                    self.auth.basic.password = template.substitute(variables)
+                if self.auth.digest is not None:
+                    template = Template(self.auth.digest.username)
+                    self.auth.digest.username = template.substitute(variables)
+                    template = Template(self.auth.digest.password)
+                    self.auth.digest.password = template.substitute(variables)
+                if self.auth.bearer_token is not None:
+                    template = Template(self.auth.bearer_token.token)
+                    self.auth.bearer_token.token = template.substitute(variables)
+            # After resolving variables, substitute path parameters into the URL and ensure protocol
+            if self.path_params:
+                substitutions = {p.name: p.value for p in self.path_params}
+                self.url = substitute_path_params(self.url, substitutions)
+
+            self.url = ensure_protocol(self.url)
+
+        except (KeyError, ValueError) as e:
+            raise SubstitutionError(f"Variable not defined: {e}")
+
+    def to_httpx(self, client: httpx.AsyncClient) -> httpx.Request:
+        """Convert the request model to an httpx request."""
+        headers = httpx.Headers(
+            [(header.name, header.value) for header in self.headers if header.enabled]
+        )
+        return client.build_request(
+            method=self.method,
+            url=self.url,
+            **(self.body.to_httpx_args() if self.body else {}),
+            headers=headers,
+            params=httpx.QueryParams(
+                [(param.name, param.value) for param in self.params if param.enabled]
+            ),
+            cookies=httpx.Cookies(
+                [
+                    (cookie.name, cookie.value)
+                    for cookie in self.cookies
+                    if cookie.enabled
+                ]
+            ),
+        )
+
     def save_to_disk(self, path: Path) -> None:
         """Save the request model to a YAML file."""
         content = self.model_dump(exclude_defaults=True, exclude_none=True)
@@ -189,6 +312,86 @@ class RequestModel(BaseModel):
                     f"Could not delete request {self.name!r} from disk: not found"
                 )
 
+    def to_curl(self, extra_args: str = "") -> str:
+        """Convert the request model to a cURL command.
+
+        Optionally supply extra arguments to insert into the command.
+
+        Args:
+            extra_args: A string of extra arguments to insert into the command.
+
+        Returns:
+            A string of the cURL command that can be used via the command line.
+        """
+        parts = ["curl"]
+        if extra_args:
+            parts.append(extra_args)
+
+        if self.method != "GET":
+            parts.append(f"-X {self.method}")
+
+        for header in self.headers:
+            if header.enabled:
+                parts.append(f"-H '{header.name}: {header.value}'")
+
+        parsed_url = urlparse(self.url)
+        existing_params = parse_qsl(parsed_url.query)
+        if self.params:
+            for param in self.params:
+                if param.enabled:
+                    existing_params.append((param.name, param.value))
+
+        new_query = urlencode(existing_params)
+        new_url = urlunparse(
+            (
+                parsed_url.scheme,
+                parsed_url.netloc,
+                parsed_url.path,
+                parsed_url.params,
+                new_query,
+                parsed_url.fragment,
+            )
+        )
+
+        if self.body and self.body.content:
+            parts.append(f"-d '{self.body.content}'")
+
+        if self.body and self.body.form_data:
+            for item in self.body.form_data:
+                if item.enabled:
+                    parts.append(f"-d '{item.name}={item.value}'")
+
+        if self.auth:
+            if self.auth.type == "basic" and self.auth.basic:
+                parts.append(
+                    f"-u '{self.auth.basic.username}:{self.auth.basic.password}'"
+                )
+            elif self.auth.type == "digest" and self.auth.digest:
+                parts.append(
+                    f"--digest -u '{self.auth.digest.username}:{self.auth.digest.password}'"
+                )
+
+        for cookie in self.cookies:
+            if cookie.enabled:
+                parts.append(f"--cookie '{cookie.name}={cookie.value}'")
+
+        if not self.options.follow_redirects:
+            parts.append("--no-location")
+
+        if not self.options.verify_ssl:
+            parts.append("--insecure")
+
+        if self.options.timeout != 5.0:  # Only add if not the default
+            parts.append(f"--max-time {self.options.timeout}")
+
+        if self.options.proxy_url:
+            parts.append(f"--proxy '{self.options.proxy_url}'")
+
+        parts.append(f"'{new_url}'")
+
+        # Join with newlines for better readability, similar to other tools
+        return " \\\n  ".join(parts)
+
     def __lt__(self, other: RequestModel) -> bool:
         return request_sort_key(self) < request_sort_key(other)
 
@@ -196,6 +399,43 @@ class RequestModel(BaseModel):
         if isinstance(other, RequestModel):
             return request_sort_key(self) == request_sort_key(other)
         return NotImplemented
+
+
+class ExampleResponse(BaseModel):
+    """A saved example response."""
+
+    id: str
+    """Unique identifier for this example."""
+
+    name: str
+    """Display name for the example."""
+
+    status_code: int
+    """The HTTP status code of the response."""
+
+    reason_phrase: str = ""
+    """The HTTP reason phrase."""
+
+    headers: list[tuple[str, str]] = Field(default_factory=list)
+    """The response headers."""
+
+    body: str = ""
+    """The response body."""
+
+    content_type: str | None = None
+    """The content type of the response."""
+
+    cookies: list[tuple[str, str]] = Field(default_factory=list)
+    """The response cookies."""
+
+    elapsed_ms: float | None = None
+    """The elapsed time in milliseconds."""
+
+    content_size: int | None = None
+    """The size of the response content in bytes."""
+
+    timestamp: float = Field(default_factory=lambda: __import__("time").time())
+    """When the example was saved."""
 
 
 class Contact(BaseModel):
