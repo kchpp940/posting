@@ -486,6 +486,56 @@ class TestSendRequest:
             )
 
 
+@use_config("general.yaml")
+@patch_env("POSTING_FOCUS__ON_STARTUP", "collection")
+class TestResponseLifecycle:
+    def test_request_failure_clears_all_response_fields(self, snap_compare):
+        """Regression test: request failure should clear response body, headers,
+        cookies, trace, script output, and URL status code."""
+        import httpx
+        from unittest import mock
+
+        async def run_before(pilot: Pilot):
+            await pilot.press(*"JJj")  # select 'get one post'
+            await pilot.press("l")  # load the request
+            await pilot.pause()
+
+            original_send = httpx.AsyncClient.send
+
+            async def failing_send(*args, **kwargs):
+                raise httpx.ConnectTimeout("Test timeout error")
+
+            with mock.patch.object(httpx.AsyncClient, "send", side_effect=failing_send):
+                await pilot.press("ctrl+j")  # send request
+                await pilot.app.workers.wait_for_complete()
+
+            await pilot.pause()
+
+            response_area = pilot.app.response_area
+            assert response_area.text_editor.text_area.text == "", "Response body should be empty"
+            assert response_area.headers_table.row_count == 0, "Headers table should be empty"
+            assert response_area.cookies_section.table.row_count == 0, "Cookies table should be empty"
+            assert len(response_area.query_one("ResponseTrace").events) == 0, "Trace events should be empty"
+            assert "response-ready" not in response_area.classes, "Should not have response-ready class"
+            assert "error" in response_area.classes, "Should have error class"
+
+            url_bar = pilot.app.url_bar
+            assert url_bar.response_status_code is None, "URL status code should be None"
+            assert url_bar.response_reason_phrase is None, "URL reason phrase should be None"
+
+            # Switch to scripts tab to verify script output is reset
+            await pilot.press("ctrl+o", "s")  # open jump mode, select Scripts tab
+            await pilot.pause()
+            script_output = pilot.app.query_one("ScriptOutput")
+            assert script_output.setup_status == "no-script", "Setup script status should be no-script"
+            assert script_output.request_status == "no-script", "Request script status should be no-script"
+            assert script_output.response_status == "no-script", "Response script status should be no-script"
+
+        assert snap_compare(
+            POSTING_MAIN, run_before=run_before, terminal_size=(88, 34)
+        )
+
+
 @use_config("modified_config.yaml")
 class TestConfig:
     def test_config(self, snap_compare):

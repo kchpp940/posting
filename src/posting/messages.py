@@ -6,3 +6,4 @@ from textual.message import Message
 @dataclass
 class HttpResponseReceived(Message):
     response: Response
+    request_id: int

@@ -9,9 +9,7 @@ from pydantic import BaseModel, Field, HttpUrl
 import rich
 import os
 from textual import log
-
 from posting.auth import HttpxBearerTokenAuth
-from posting.files import ImportPathAllocator, InvalidNameError
 from posting.tuple_to_multidict import tuples_to_dict
 from posting.variables import SubstitutionError
 from posting.version import VERSION
@@ -542,38 +540,12 @@ class Collection(BaseModel):
 
     def save_to_disk(self, path: Path) -> None:
         """Save the collection to a directory on disk."""
-        path.mkdir(parents=True, exist_ok=True)
-
         if self.readme:
             readme_path = path / "README.md"
             readme_path.write_text(self.readme)
             rich.print(f"Saved collection README to {str(readme_path)!r}.")
-
-        allocator = ImportPathAllocator(
-            root_directory=path,
-            directory_naming_style="slug",
-            file_naming_style="slug",
-            check_disk=True,
-        )
-
         for request in self.requests:
-            if request.path and request.path.parent == path:
-                save_path = request.path
-            else:
-                try:
-                    save_path = allocator.allocate_request_path(
-                        request.name, request.method, path
-                    )
-                except InvalidNameError as e:
-                    rich.print(
-                        f"Warning: Skipping {request.method} {request.name}: {e}",
-                        style="yellow",
-                    )
-                    continue
-
-            request.path = save_path
-            request.save_to_disk(save_path)
-
+            request.save_to_disk(path / f"{request.name}.posting.yaml")
         for child in self.children:
             child.save_to_disk(path / child.name)
 

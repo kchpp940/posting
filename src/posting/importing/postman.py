@@ -19,10 +19,6 @@ from posting.collection import (
     RequestModel,
     HttpRequestMethod,
 )
-from posting.files import (
-    ImportPathAllocator,
-    InvalidNameError,
-)
 
 
 class Variable(BaseModel):
@@ -180,61 +176,28 @@ def format_request(name: str, request: PostmanRequest) -> RequestModel:
 
 
 def process_item(
-    item: RequestItem,
-    parent_collection: Collection,
-    base_path: Path,
-    console: Console,
-    allocator: ImportPathAllocator,
+    item: RequestItem, parent_collection: Collection, base_path: Path
 ) -> None:
-    child_path: Path | None = None
-    child_collection: Collection | None = None
-
     if item.item is not None:
-        try:
-            child_path = allocator.allocate_directory(item.name, base_path)
-        except InvalidNameError as e:
-            console.print(
-                f"Warning: Could not sanitize folder name {item.name!r}: {e}. "
-                f"Items in this folder will be placed in the parent directory.",
-                style="yellow",
-            )
-            for sub_item in item.item:
-                process_item(
-                    sub_item, parent_collection, base_path, console, allocator
-                )
-        else:
-            child_collection = Collection(path=child_path, name=item.name)
-            parent_collection.children.append(child_collection)
+        # This is a folder - create a subcollection
+        child_path = base_path / item.name
+        child_collection = Collection(path=child_path, name=item.name)
+        parent_collection.children.append(child_collection)
 
-            for sub_item in item.item:
-                process_item(
-                    sub_item, child_collection, child_path, console, allocator
-                )
+        # Process items in this folder
+        for sub_item in item.item:
+            process_item(sub_item, child_collection, child_path)
 
     if item.request is not None:
-        target_collection = child_collection if child_collection else parent_collection
-        target_path = child_path if child_path else base_path
-
-        method = item.request.method if item.request.method else "GET"
-        raw_name = item.name
-
-        try:
-            request = format_request(raw_name, item.request)
-            request_path = allocator.allocate_request_path(
-                raw_name, method, target_path
-            )
-            request.path = request_path
-            target_collection.requests.append(request)
-        except InvalidNameError as e:
-            allocator.skip_request(
-                method=method,
-                name=raw_name,
-                reason=str(e),
-            )
-            console.print(
-                f"Warning: Skipping {method} {raw_name}: {e}",
-                style="yellow",
-            )
+        # This is a request - add it to the current collection
+        file_name = "".join(
+            word.capitalize()
+            for word in re.sub(r"[^A-Za-z0-9\.]+", " ", item.name).split()
+        )
+        request = format_request(item.name, item.request)
+        request_path = parent_collection.path / f"{file_name}.posting.yaml"
+        request.path = request_path
+        parent_collection.requests.append(request)
 
 
 def import_postman_spec(
@@ -257,52 +220,15 @@ def import_postman_spec(
         version="2.0.0",
     )
 
-    collection_name = spec_path.stem
-
+    base_dir = spec_path.parent
     if output_path is not None:
-        collection_path = Path(output_path) if isinstance(output_path, str) else output_path
-        collection_path.mkdir(parents=True, exist_ok=True)
-        is_existing_directory = any(collection_path.iterdir())
-        allocator = ImportPathAllocator(
-            root_directory=collection_path,
-            directory_naming_style="preserve",
-            file_naming_style="camelcase",
-            check_disk=is_existing_directory,
-        )
-    else:
-        from posting.locations import default_collection_directory
+        base_dir = Path(output_path) if isinstance(output_path, str) else output_path
 
-        base_dir = Path(default_collection_directory())
-        root_allocator = ImportPathAllocator(
-            root_directory=base_dir,
-            directory_naming_style="preserve",
-            file_naming_style="camelcase",
-            check_disk=True,
-        )
-        try:
-            collection_path = root_allocator.allocate_directory(collection_name, base_dir)
-        except InvalidNameError:
-            collection_path = root_allocator.allocate_directory("collection", base_dir)
-            console.print(
-                f"Warning: Could not sanitize collection name {collection_name!r}, "
-                f"using {collection_path.name!r} instead.",
-                style="yellow",
-            )
-
-        allocator = ImportPathAllocator(
-            root_directory=collection_path,
-            directory_naming_style="preserve",
-            file_naming_style="camelcase",
-            check_disk=False,
-        )
-
-    main_collection = Collection(path=collection_path, name=info.title)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    main_collection = Collection(path=base_dir, name=info.title)
     main_collection.readme = main_collection.generate_readme(info)
 
     for item in spec.item:
-        process_item(item, main_collection, collection_path, console, allocator)
-
-    if allocator.total_skipped > 0:
-        console.print(allocator.get_skipped_summary(), style="yellow")
+        process_item(item, main_collection, base_dir)
 
     return main_collection, spec

@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 from contextlib import redirect_stdout, redirect_stderr
 import os
@@ -353,17 +354,18 @@ class MainScreen(Screen[None]):
 
     async def send_request(self) -> None:
         try:
-            self.url_bar.clear_events()
-            script_output = self.response_script_output
+            response_area = self.response_area
+            url_bar = self.url_bar
+            response_trace = self.response_trace
         except NoMatches:
-            # The UI is lazily loaded, so the widgets are not guaranteed to be available.
-            # If you load the UI then immediately press enter, this method would be called
-            # but if the widgets are not available, there's nothing we can do.
-            # We no-op, as the widgets are only unavailable for some milliseconds, and
-            # so it's almost certainly just a mistaken double-tap of the enter key.
             return
 
-        script_output.reset()
+        request_id = response_area.next_request_id()
+        response_area.on_request_start(request_id)
+        url_bar.clear_events()
+        url_bar.clear_response_status()
+        response_trace.events = {}
+        response_trace.recompose()
 
         request_options = self.request_options.to_model()
 
@@ -380,8 +382,11 @@ class MainScreen(Screen[None]):
         script_context = PostingContext(app)
 
         cert = cast(CertTypes, tuple(httpx_cert_config))
+        error_title: str | None = None
+        error_message: str | None = None
+        response_received: bool = False
+
         try:
-            # Run setup scripts first
             request_model = self.build_request_model(request_options)
             if setup_script := request_model.scripts.setup:
                 try:
@@ -398,7 +403,6 @@ class MainScreen(Screen[None]):
             else:
                 self.response_script_output.set_setup_status("no-script")
 
-            # Now apply the template
             variables = get_variables()
             try:
                 request_model.apply_template(variables)
@@ -409,8 +413,6 @@ class MainScreen(Screen[None]):
             verify_ssl = request_model.options.verify_ssl
             verify: str | bool = verify_ssl
             if verify_ssl and cert_config.ca_bundle is not None:
-                # If verification is enabled and a CA bundle is supplied,
-                # use the CA bundle.
                 verify = cert_config.ca_bundle
 
             timeout = request_model.options.timeout
@@ -423,27 +425,32 @@ class MainScreen(Screen[None]):
             ) as client:
                 script_context.request = request_model
 
-                # If there's an associated pre-request script, run it.
                 if on_request := request_model.scripts.on_request:
                     try:
                         self.get_and_run_script(
                             on_request,
                             "on_request",
                             True,
-                            # The args below are passed to the script function.
                             request_model,
                             script_context,
                         )
                     except Exception:
                         self.response_script_output.set_request_status("error")
-                        # TODO - load the error into the response area, or log it.
                     else:
                         self.response_script_output.set_request_status("success")
                 else:
                     self.response_script_output.set_request_status("no-script")
-                request = self.build_httpx_request(request_model, client)
 
-                # Prioritise user-defined `User-Agent` header over Posting's default.
+                current_request_id = request_id
+
+                async def trace_callback(event: Event, info: dict[str, Any]) -> None:
+                    if self.response_area.is_stale_request(current_request_id):
+                        return
+                    await self.response_trace.log_event(event, info)
+                    self.url_bar.log_event(event, info)
+
+                request = self.build_httpx_request(request_model, client, trace_callback)
+
                 if "User-Agent" not in request.headers or request.headers.get(
                     "user-agent", ""
                 ).startswith("python-httpx"):
@@ -455,7 +462,8 @@ class MainScreen(Screen[None]):
                     follow_redirects=request_options.follow_redirects,
                 )
 
-                self.post_message(HttpResponseReceived(response))
+                self.post_message(HttpResponseReceived(response, request_id))
+                response_received = True
 
                 script_context.response = response
                 if on_response := request_model.scripts.on_response:
@@ -464,50 +472,62 @@ class MainScreen(Screen[None]):
                             on_response,
                             "on_response",
                             True,
-                            # The args below are passed to the script function.
                             response,
                             script_context,
                         )
                     except Exception:
                         self.response_script_output.set_response_status("error")
-                        # TODO - load the error into the response area, or log it.
                     else:
                         self.response_script_output.set_response_status("success")
                 else:
                     self.response_script_output.set_response_status("no-script")
 
+        except asyncio.CancelledError:
+            error_title = "Cancelled"
+            error_message = "Request was cancelled"
+            raise
         except httpx.ConnectTimeout as connect_timeout:
             log.error("Connect timeout", connect_timeout)
-            self.notify(
-                severity="error",
-                title="Connect timeout",
-                message=f"Couldn't connect within {request_options.timeout} seconds.",
-            )
+            error_title = "Connect timeout"
+            error_message = f"Couldn't connect within {request_options.timeout} seconds."
+            self.notify(severity="error", title=error_title, message=error_message)
         except httpx.ReadTimeout as read_timeout:
             log.error("Read timeout", read_timeout)
-            self.notify(
-                severity="error",
-                title="Read timeout",
-                message=f"Couldn't read data within {request_options.timeout} seconds.",
-            )
+            error_title = "Read timeout"
+            error_message = f"Couldn't read data within {request_options.timeout} seconds."
+            self.notify(severity="error", title=error_title, message=error_message)
         except httpx.WriteTimeout as write_timeout:
             log.error("Write timeout", write_timeout)
-            self.notify(
-                severity="error",
-                title="Write timeout",
-                message=f"Couldn't send data within {request_options.timeout} seconds.",
-            )
+            error_title = "Write timeout"
+            error_message = f"Couldn't send data within {request_options.timeout} seconds."
+            self.notify(severity="error", title=error_title, message=error_message)
+        except httpx.HTTPError as http_error:
+            log.error("HTTP error", http_error)
+            error_title = "HTTP error"
+            error_message = str(http_error)
+            self.notify(severity="error", title=error_title, message=error_message)
         except Exception as e:
             log.error("Error sending request", e)
             log.error("Type of error", type(e))
             self.url_input.add_class("error")
-            self.notify(
-                severity="error",
-                title="Couldn't send request",
-                message=str(e),
-            )
+            error_title = "Request failed"
+            error_message = str(e)
+            self.notify(severity="error", title=error_title, message=error_message)
         else:
             self.url_input.remove_class("error")
+        finally:
+            if not response_received and error_title is not None:
+                try:
+                    response_area.on_request_failed(
+                        request_id,
+                        error_title=error_title,
+                        error_message=error_message,
+                    )
+                    url_bar.clear_response_status()
+                    response_trace.events = {}
+                    response_trace.recompose()
+                except NoMatches:
+                    pass
 
     @work(exclusive=True)
     async def send_via_worker(self) -> None:
@@ -527,6 +547,9 @@ class MainScreen(Screen[None]):
     def on_response_received(self, event: HttpResponseReceived) -> None:
         """Update the response area with the response."""
 
+        if self.response_area.is_stale_request(event.request_id):
+            return
+
         # If the config to automatically move the focus on receipt
         # of a response has been set, move focus as required.
         focus_on_response = self.settings.focus.on_response
@@ -535,7 +558,7 @@ class MainScreen(Screen[None]):
         elif focus_on_response == "tabs":
             self.response_area.content_tabs.focus()
 
-        self.response_area.response = event.response
+        self.response_area.on_request_success(event.request_id, event.response)
         self.url_bar.response_status_code = event.response.status_code
         self.url_bar.response_reason_phrase = event.response.reason_phrase
         self.cookies.update(event.response.cookies)
@@ -825,10 +848,13 @@ class MainScreen(Screen[None]):
         self,
         request_model: RequestModel,
         client: httpx.AsyncClient,
+        trace_callback: Any | None = None,
     ) -> httpx.Request:
         """Build an httpx request from the UI."""
         request = request_model.to_httpx(client)
-        request.extensions = {"trace": self.log_request_trace_event}
+        if trace_callback is None:
+            trace_callback = self.log_request_trace_event
+        request.extensions = {"trace": trace_callback}
 
         return request
 
