@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from functools import partial
 import os
 from pathlib import Path
-from typing import Union
+from typing import Any, Union
 from urllib.parse import urlparse
 from rich.style import Style
 from rich.text import Text, TextType
@@ -11,6 +11,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
+from textual.events import Click
 from textual.geometry import Region
 from textual.message import Message
 from textual.reactive import Reactive, reactive
@@ -84,6 +85,12 @@ Sub-collections cannot be deleted from the UI yet.
             show=False,
             tooltip="Delete the collection under the cursor.",
         ),
+        Binding(
+            "f",
+            "toggle_favorite",
+            "Favorite",
+            tooltip="Toggle favorite status for the request under the cursor.",
+        ),
     ]
 
     COMPONENT_CLASSES = {
@@ -133,6 +140,15 @@ Sub-collections cannot be deleted from the UI yet.
     @dataclass
     class RequestCacheUpdated(Message):
         cached_base_urls: list[str]
+        tree: "CollectionTree"
+
+        @property
+        def control(self) -> "CollectionTree":
+            return self.tree
+
+    @dataclass
+    class MetadataUpdated(Message):
+        """Favorites or recent list was updated."""
         tree: "CollectionTree"
 
         @property
@@ -203,10 +219,18 @@ Sub-collections cannot be deleted from the UI yet.
             method = (
                 f"{node.data.method[:3]}" if isinstance(node.data, RequestModel) else ""
             )
+
+            star_icon = ""
+            if isinstance(node.data, RequestModel):
+                root_collection = self.root.data
+                if isinstance(root_collection, Collection) and root_collection.is_favorite(node.data):
+                    star_icon = "★ "
+
             node_label = Text.assemble(
                 open_indicator,
                 Text(method, style=method_style),
                 " ",
+                star_icon,
                 node_label,
             )
             prefix = ""
@@ -481,6 +505,24 @@ Sub-collections cannot be deleted from the UI yet.
             after=cursor_node,
         )
 
+    def action_toggle_favorite(self) -> None:
+        cursor_node = self.cursor_node
+        if cursor_node is None:
+            return
+
+        if isinstance(cursor_node.data, RequestModel):
+            root_collection = self.root.data
+            if isinstance(root_collection, Collection):
+                request = cursor_node.data
+                is_favorited = root_collection.toggle_favorite(request)
+                if is_favorited:
+                    self.notify(title="Added to favorites", message=request.name, timeout=2)
+                else:
+                    self.notify(title="Removed from favorites", message=request.name, timeout=2)
+                self._clear_line_cache()
+                self.refresh()
+                self.post_message(self.MetadataUpdated(tree=self))
+
     def action_delete_request(self) -> None:
         cursor_node = self.cursor_node
         if cursor_node is None:
@@ -488,8 +530,13 @@ Sub-collections cannot be deleted from the UI yet.
 
         if isinstance(cursor_node.data, RequestModel):
             cursor_request = cursor_node.data
+            if cursor_request.path:
+                root_collection = self.root.data
+                if isinstance(root_collection, Collection):
+                    root_collection.remove_request_paths([cursor_request.path])
             cursor_request.delete_from_disk()
             cursor_node.remove()
+            self.post_message(self.MetadataUpdated(tree=self))
 
     async def action_delete_request_with_confirmation(self) -> None:
         cursor_node = self.cursor_node
@@ -500,8 +547,13 @@ Sub-collections cannot be deleted from the UI yet.
             if confirmed is True:
                 if cursor_node and isinstance(cursor_node.data, RequestModel):
                     cursor_request = cursor_node.data
+                    if cursor_request.path:
+                        root_collection = self.root.data
+                        if isinstance(root_collection, Collection):
+                            root_collection.remove_request_paths([cursor_request.path])
                     cursor_request.delete_from_disk()
                     cursor_node.remove()
+                    self.post_message(self.MetadataUpdated(tree=self))
 
         if isinstance(cursor_node.data, RequestModel):
             cursor_path = cursor_node.data.path
@@ -549,6 +601,91 @@ Sub-collections cannot be deleted from the UI yet.
             )
 
 
+class QuickAccessItem(Static):
+    def __init__(
+        self,
+        request: RequestModel,
+        collection: Collection,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.request = request
+        self.collection = collection
+        self.can_focus = True
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self.post_message(QuickAccess.RequestSelected(request=self.request))
+
+    def render(self) -> TextType:
+        theme_vars = self.app.theme_variables
+        default_styles = {
+            "get": theme_vars.get("text-primary"),
+            "post": theme_vars.get("text-success"),
+            "put": theme_vars.get("text-warning"),
+            "delete": theme_vars.get("text-error"),
+            "options": theme_vars.get("text-muted"),
+            "head": theme_vars.get("text-muted"),
+        }
+        method = self.request.method.lower()
+        method_style = theme_vars.get(
+            f"method-{method}",
+            default_styles.get(method),
+        )
+        star = "★ " if self.collection.is_favorite(self.request) else ""
+        return Text.assemble(
+            " ",
+            Text(f"{self.request.method[:3]}", style=method_style),
+            " ",
+            star,
+            self.request.name,
+        )
+
+
+class QuickAccess(VerticalScroll):
+    @dataclass
+    class RequestSelected(Message):
+        request: RequestModel
+
+    def __init__(
+        self,
+        collection: Collection,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.collection = collection
+        self.can_focus = False
+
+    def compose(self) -> ComposeResult:
+        yield Static("[bold]★ 收藏[/]", id="favorites-header")
+        yield Vertical(id="favorites-list")
+        yield Static("[bold]🕑 最近使用[/]", id="recent-header")
+        yield Vertical(id="recent-list")
+
+    def on_mount(self) -> None:
+        self.refresh_lists()
+
+    def refresh_lists(self) -> None:
+        favorites = self.collection.get_favorite_requests()
+        recent = self.collection.get_recent_requests()
+
+        favorites_list = self.query_one("#favorites-list", Vertical)
+        recent_list = self.query_one("#recent-list", Vertical)
+
+        favorites_list.remove_children()
+        recent_list.remove_children()
+
+        for request in favorites:
+            favorites_list.mount(QuickAccessItem(request, self.collection))
+
+        for request in recent:
+            recent_list.mount(QuickAccessItem(request, self.collection))
+
+        self.set_class(len(favorites) == 0 and len(recent) == 0, "hidden")
+        self.query_one("#favorites-header", Static).set_class(len(favorites) == 0, "hidden")
+        self.query_one("#recent-header", Static).set_class(len(recent) == 0, "hidden")
+
+
 class RequestPreview(VerticalScroll):
     request: Reactive[RequestModel | None] = reactive(None)
 
@@ -585,6 +722,14 @@ class CollectionBrowser(Vertical):
             "[i]Collection is empty.[/]\n\nPress [b]ctrl+s[/b] to save the current request.\n\nPress [b]ctrl+h[/b] to toggle this panel.",
             id="empty-collection-label",
         )
+
+        if collection is not None:
+            quick_access = QuickAccess(
+                collection=collection,
+                id="quick-access",
+            )
+            quick_access.can_focus = False
+            yield quick_access
 
         tree = CollectionTree(
             label=collection.name,
@@ -648,6 +793,7 @@ class CollectionBrowser(Vertical):
         """Update the request tree node with the new request model."""
         currently_open = self.collection_tree.currently_open
         if currently_open is not None and isinstance(currently_open.data, RequestModel):
+            old_path = currently_open.data.path
             currently_open.data = request_model
             currently_open.set_label(request_model.name or "")
             self.collection_tree.cache_request(request_model)
@@ -655,6 +801,42 @@ class CollectionBrowser(Vertical):
             # Update the description preview if it's the one currently being displayed.
             if currently_open is self.collection_tree.cursor_node:
                 self.request_preview.request = request_model
+            # Handle rename - update favorites and recent if path changed
+            if old_path and request_model.path and old_path != request_model.path:
+                root_collection = self.collection_tree.root.data
+                if isinstance(root_collection, Collection):
+                    root_collection.update_request_path(old_path, request_model.path)
+                    self.collection_tree.post_message(
+                        self.collection_tree.MetadataUpdated(tree=self.collection_tree)
+                    )
+
+    def _find_request_node(self, request: RequestModel) -> TreeNode[CollectionNode] | None:
+        """Find the tree node corresponding to a request model."""
+        for node in self.collection_tree.walk_nodes():
+            if node.data is request:
+                return node
+            if isinstance(node.data, RequestModel) and node.data.path == request.path:
+                return node
+        return None
+
+    @on(QuickAccess.RequestSelected)
+    def on_quick_access_request_selected(self, event: QuickAccess.RequestSelected) -> None:
+        """Handle request selection from quick access panel."""
+        event.stop()
+        node = self._find_request_node(event.request)
+        if node is not None:
+            self.collection_tree.select_node(node)
+            self.collection_tree.currently_open = node
+            self.collection_tree._clear_line_cache()
+            self.collection_tree.refresh()
+
+    @on(CollectionTree.MetadataUpdated)
+    def on_metadata_updated(self, event: CollectionTree.MetadataUpdated) -> None:
+        """Refresh quick access and tree when metadata changes."""
+        event.stop()
+        self.quick_access.refresh_lists()
+        self.collection_tree._clear_line_cache()
+        self.collection_tree.refresh()
 
     @property
     def request_preview(self) -> RequestPreview:
@@ -663,3 +845,7 @@ class CollectionBrowser(Vertical):
     @property
     def collection_tree(self) -> CollectionTree:
         return self.query_one(CollectionTree)
+
+    @property
+    def quick_access(self) -> QuickAccess:
+        return self.query_one(QuickAccess)

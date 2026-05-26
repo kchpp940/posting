@@ -338,14 +338,6 @@ class UrlBar(Vertical):
         self.trace_markers.update("")
         self._trace_events.clear()
 
-    def clear_response_status(self) -> None:
-        """Clear the response status code display."""
-        self.response_status_code = None
-        self.response_reason_phrase = None
-        self.status_code_label.display = False
-        self.status_code_label.remove_class("-success", "-warning", "-error")
-        self.status_code_label.update("")
-
     @property
     def trace_markers(self) -> Label:
         """Get the trace markers."""

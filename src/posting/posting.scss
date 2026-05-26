@@ -64,6 +64,11 @@ Posting {
       &:focus {
         outline: vkey $accent;
       }
+      & QuickAccess {
+        padding: 0;
+        margin-bottom: 0;
+        border-bottom: solid $surface-lighten-1 30%;
+      }
       & RequestPreview {
         border-top: none;
         background: $surface 100%;
@@ -854,6 +859,47 @@ Select {
 CollectionBrowser {
   &.section {
     border-subtitle-align: left;
+  }
+
+  & QuickAccess {
+    height: auto;
+    width: 100%;
+    padding: 1 1 0 1;
+    border-bottom: solid $surface-lighten-1 50%;
+    margin-bottom: 1;
+
+    &.hidden {
+      display: none;
+    }
+
+    & Static {
+      padding: 0 1;
+      color: $text-muted;
+      text-style: bold;
+
+      &.hidden {
+        display: none;
+      }
+    }
+
+    & Vertical {
+      width: 100%;
+    }
+
+    & QuickAccessItem {
+      padding: 0 1;
+      width: 100%;
+      color: $foreground 80%;
+
+      &:hover {
+        background: $surface-lighten-1 30%;
+      }
+
+      &:focus {
+        background: $primary 20%;
+        color: $foreground;
+      }
+    }
   }
 
   & RequestPreview {

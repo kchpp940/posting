@@ -132,6 +132,8 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
             output_path.mkdir(parents=True, exist_ok=True)
             collection.path = output_path
             collection.save_to_disk(output_path)
+            if collection.prune_metadata():
+                collection.save_metadata()
         elif type.lower() == "postman":
             from posting.importing.postman import import_postman_spec, create_env_file
 
@@ -145,6 +147,8 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
             output_path.mkdir(parents=True, exist_ok=True)
             collection.path = output_path
             collection.save_to_disk(output_path)
+            if collection.prune_metadata():
+                collection.save_metadata()
 
             # Create the environment file in the collection directory.
             env_file = create_env_file(
