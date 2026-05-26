@@ -39,10 +39,9 @@ from posting.collection import (
     Header,
     HttpRequestMethod,
     Options,
-    Preset,
     RequestModel,
+    ResponseExample,
 )
-from posting.widgets.request.preset_editor import PresetEditor
 
 from posting.commands import PostingProvider
 from posting.config import SETTINGS, Settings
@@ -86,7 +85,9 @@ from posting.widgets.request.url_bar import CurlMessage, UrlInput, UrlBar
 from posting.urls import extract_path_param_names
 from urllib.parse import urlparse, urlunparse
 from posting.widgets.response.response_area import ResponseArea
+from posting.widgets.response.response_examples import ResponseExamples
 from posting.widgets.response.response_trace import Event, ResponseTrace
+from posting.widgets.response.save_example_modal import SaveExampleData, SaveExampleModal
 from posting.widgets.response.script_output import ScriptOutput
 from posting.widgets.rich_log import RichLogIO
 from posting.xresources import load_xresources_themes
@@ -543,6 +544,250 @@ class MainScreen(Screen[None]):
         self.cookies.update(event.response.cookies)
         self.response_trace.trace_complete()
 
+    # --- Response examples --------------------------------------------------
+
+    def _current_open_request(self) -> RequestModel | None:
+        """Return the request model currently open in the collection tree.
+
+        Returns None if no request is open (e.g. before the user has selected
+        a request from the collection browser).
+        """
+        open_node = self.collection_tree.currently_open
+        if open_node is None:
+            return None
+        open_request = open_node.data
+        if isinstance(open_request, RequestModel):
+            return open_request
+        return None
+
+    def action_save_response_as_example(self) -> None:
+        """Save the currently displayed response as an example attached to
+        the open request.
+
+        Only successful (2xx) responses may be saved as examples. Failed
+        responses (non-2xx) are never written to the examples list; they
+        can only be viewed in the response area immediately after the
+        request completes, and will not overwrite existing examples.
+
+        When the user confirms, a modal is shown to enter a name. If an
+        example with the same name already exists, the user is prompted to
+        either overwrite the existing example or save with a new name.
+        After saving, both the Examples list and the request file on disk
+        are updated.
+        """
+        response = self.response_area._latest_response
+        if response is None:
+            self.notify(
+                title="No response to save",
+                message="Send a request first, then save its response as an example.",
+                severity="warning",
+                timeout=5,
+            )
+            return
+
+        if not (200 <= response.status_code < 300):
+            self.notify(
+                title="Cannot save failed response",
+                message=(
+                    "Only successful responses (2xx) can be saved as examples. "
+                    "Failed responses are not written to the examples list and "
+                    "will never overwrite existing saved examples."
+                ),
+                severity="warning",
+                timeout=5,
+            )
+            return
+
+        request_model = self._current_open_request()
+        if request_model is None:
+            self.notify(
+                title="No request open",
+                message=(
+                    "Open a request from the collection browser first. "
+                    "Examples are attached to a saved request."
+                ),
+                severity="warning",
+                timeout=5,
+            )
+            return
+
+        examples = list(request_model.response_examples or [])
+
+        # Generate a default name based on the response status
+        default_name = f"response-{response.status_code}"
+        has_existing_with_same_name = any(
+            ex.name == default_name for ex in examples
+        )
+
+        def handle_save(data: SaveExampleData | None) -> None:
+            if data is None:
+                return
+
+            existing_examples = list(request_model.response_examples or [])
+            current_viewed = self.response_area.viewed_example
+
+            if data.overwrite:
+                # Remember if we're overwriting the currently-viewed example
+                viewing_this_one = False
+                if current_viewed is not None and current_viewed.name == data.name:
+                    viewing_this_one = True
+
+                # Remove existing example(s) with the same name
+                existing_examples = [
+                    ex for ex in existing_examples if ex.name != data.name
+                ]
+            else:
+                # Check for duplicate names when not overwriting
+                if any(ex.name == data.name for ex in existing_examples):
+                    self.notify(
+                        title="Example name exists",
+                        message=(
+                            f"An example named '{data.name}' already exists. "
+                            "Choose 'Overwrite' to replace it, or enter a different name."
+                        ),
+                        severity="warning",
+                        timeout=5,
+                    )
+                    return
+
+            example = ResponseExample.from_httpx(
+                response,
+                name=data.name,
+                description=f"Saved from the response area at {response.status_code}.",
+            )
+            existing_examples.append(example)
+            request_model.response_examples = existing_examples
+
+            # Persist the updated request so the example survives app restarts.
+            if request_model.path is not None:
+                try:
+                    request_model.save_to_disk(request_model.path)
+                except Exception as exc:
+                    self.notify(
+                        title="Could not save example to disk",
+                        message=str(exc),
+                        severity="error",
+                        timeout=5,
+                    )
+                    return
+
+            self.collection_browser.update_currently_open_node(request_model)
+
+            # Update the examples list — watch_response_examples handles
+            # preserving the current view if possible.
+            self.response_area.response_examples = list(existing_examples)
+
+            # If we overwrote the example that was being viewed, switch to
+            # the new version. Otherwise, leave the view exactly as it was.
+            if data.overwrite and current_viewed is not None:
+                if current_viewed.name == data.name:
+                    self.response_area.viewed_example = example
+
+            action = "overwritten" if data.overwrite else "saved"
+            self.notify(
+                title=f"Response example {action}",
+                message=(
+                    f"{action.capitalize()} '{data.name}' ({response.status_code}) "
+                    f"to '{request_model.name}.posting.yaml'."
+                ),
+                timeout=5,
+            )
+
+        self.app.push_screen(
+            SaveExampleModal(
+                initial_name=default_name,
+                has_existing_with_same_name=has_existing_with_same_name,
+                is_failed_response=False,
+            ),
+            handle_save,
+        )
+
+    def action_show_latest_response(self) -> None:
+        """Return the response area to displaying the latest live response."""
+        self.response_area.viewed_example = None
+
+    def action_show_saved_example(self) -> None:
+        """Switch the response area to display the first saved example."""
+        examples = self.response_area.response_examples
+        if not examples:
+            self.notify(
+                title="No saved examples",
+                message="This request has no saved response examples.",
+                severity="warning",
+                timeout=3,
+            )
+            return
+        self.response_area.viewed_example = examples[0]
+
+    def action_delete_response_example(self) -> None:
+        """Delete the example currently selected in the Examples tab.
+
+        If the deleted example was the one being viewed, the view
+        automatically falls back to the latest response.
+        """
+        examples_widget = self.response_area.examples_widget
+        example = examples_widget.selected_example()
+        if example is None:
+            self.notify(
+                title="No example selected",
+                message="Select an example in the Examples tab first.",
+                severity="warning",
+                timeout=3,
+            )
+            return
+
+        request_model = self._current_open_request()
+        if request_model is None:
+            return
+
+        # Helper to identify the same example (same triple)
+        def is_same(ex: ResponseExample) -> bool:
+            return (
+                ex.name == example.name
+                and ex.created_at == example.created_at
+                and ex.status_code == example.status_code
+            )
+
+        remaining = [
+            ex for ex in (request_model.response_examples or [])
+            if not is_same(ex)
+        ]
+        request_model.response_examples = remaining
+
+        if request_model.path is not None:
+            try:
+                request_model.save_to_disk(request_model.path)
+            except Exception as exc:
+                self.notify(
+                    title="Could not save request",
+                    message=str(exc),
+                    severity="error",
+                    timeout=5,
+                )
+                return
+
+        self.collection_browser.update_currently_open_node(request_model)
+
+        # Update the examples list. watch_response_examples will detect if
+        # the deleted example was being viewed and automatically fall back
+        # to the latest response.
+        self.response_area.response_examples = list(remaining)
+
+        self.notify(
+            title="Example deleted",
+            message=(
+                f"Removed example '{example.name or '(unnamed)'}' from "
+                f"'{request_model.name}.posting.yaml'."
+            ),
+            timeout=4,
+        )
+
+    @on(ResponseExamples.DeleteExampleRequested)
+    def _on_delete_example_requested(
+        self, _event: ResponseExamples.DeleteExampleRequested
+    ) -> None:
+        self.action_delete_response_example()
+
     @on(CollectionTree.RequestSelected)
     def on_request_selected(self, event: CollectionTree.RequestSelected) -> None:
         """Load a request model into the UI when a request is selected."""
@@ -730,6 +975,16 @@ class MainScreen(Screen[None]):
             "currently open node should contain a request model"
         )
 
+        # Preserve any saved response examples when re-saving the request.
+        # `build_request_model` only pulls data from the UI, which has no
+        # representation of the response examples, so we need to copy them
+        # over from the previously open request model.
+        open_node = self.collection_tree.currently_open
+        if open_node is not None and isinstance(open_node.data, RequestModel):
+            existing_examples = open_node.data.response_examples
+            if existing_examples:
+                request_model.response_examples = list(existing_examples)
+
         # At this point, either we're reusing the pre-existing home for the request
         # on disk, or the new location on disk which was assigned during the "new request flow"
         save_path = request_model.path
@@ -838,10 +1093,8 @@ class MainScreen(Screen[None]):
     def on_url_changed(self, event: Input.Changed) -> None:
         """When the URL changes, sync path params table rows to match placeholders."""
         self._sync_path_params_from_url()
-        self._refresh_url_highlighter()
 
-    def _refresh_url_highlighter(self) -> None:
-        """Refresh the URL input's variable highlighting using current path param values."""
+        # Inform the URL highlighter of current path param values (by name) for highlighting.
         try:
             table = self.path_params_table
         except NoMatches:
@@ -857,115 +1110,6 @@ class MainScreen(Screen[None]):
                 params[str(key)] = str(val)
         self.url_input.highlighter.set_path_params(params)
         self.url_input.refresh()
-
-    @on(PresetEditor.PresetChanged)
-    def on_preset_changed(self, event: PresetEditor.PresetChanged) -> None:
-        """Handle a preset being selected or deselected."""
-        event.stop()
-        if event.preset is None:
-            return
-        self._apply_preset(event.preset)
-
-    def _apply_preset(self, preset: Preset) -> None:
-        """Apply a preset's params / headers / body to the editing area, then
-        refresh the URL preview, variable highlighting, and content tab
-        indicators so the change is visible through existing mechanisms."""
-        request_model = self.build_request_model(self.request_options.to_model())
-        preset.load_into(request_model)
-
-        self.params_table.replace_all_rows(
-            ((param.name, param.value) for param in request_model.params),
-            (param.enabled for param in request_model.params),
-        )
-
-        self.headers_table.replace_all_rows(
-            ((header.name, header.value) for header in request_model.headers),
-            (header.enabled for header in request_model.headers),
-        )
-
-        if request_model.body:
-            if request_model.body.content:
-                self.request_body_text_area.text = request_model.body.content
-                self.request_editor.request_body_type_select.value = "text-body-editor"
-                self.request_editor.form_editor.replace_all_rows([])
-            elif request_model.body.form_data:
-                self.request_editor.form_editor.replace_all_rows(
-                    (
-                        (param.name, param.value)
-                        for param in request_model.body.form_data
-                    ),
-                    (param.enabled for param in request_model.body.form_data),
-                )
-                self.request_editor.request_body_type_select.value = "form-body-editor"
-                self.request_body_text_area.text = ""
-        else:
-            self.request_body_text_area.text = ""
-            self.request_editor.form_editor.replace_all_rows([])
-            self.request_editor.request_body_type_select.value = "no-body-label"
-
-        self._sync_path_params_from_url()
-        self._refresh_url_highlighter()
-        self._refresh_content_tab_indicators()
-
-    @on(PresetEditor.PresetSaveRequested)
-    def on_preset_save_requested(self, event: PresetEditor.PresetSaveRequested) -> None:
-        """Handle saving the current state as a new or updated preset."""
-        event.stop()
-        current_model = self.build_request_model(self.request_options.to_model())
-        preset = Preset.from_request(event.preset_name, current_model)
-        self.request_editor.preset_editor.add_or_update_preset(preset)
-        self.notify(
-            title="Preset saved",
-            message=f"Saved preset '{event.preset_name}'",
-            timeout=3,
-        )
-
-    @on(PresetEditor.PresetDeleteRequested)
-    def on_preset_delete_requested(self, event: PresetEditor.PresetDeleteRequested) -> None:
-        """Handle deleting a preset."""
-        event.stop()
-        preset_name = event.preset_name
-        self.request_editor.preset_editor.remove_preset(preset_name)
-        self.notify(
-            title="Preset deleted",
-            message=f"Deleted preset '{preset_name}'",
-            timeout=3,
-        )
-
-    def _refresh_content_tab_indicators(self) -> None:
-        """Refresh the small • indicator on Headers / Query / Body / Path tabs to
-        reflect current editing area state. Used after applying a preset so the
-        UI clearly shows which sections have data."""
-        try:
-            headers_tab = self.query_one("#--content-tab-headers-pane", ContentTab)
-            headers_tab.update(
-                "Headers[cyan b]•[/]" if self.headers_table.row_count else "Headers"
-            )
-        except NoMatches:
-            pass
-        try:
-            params_tab = self.query_one("#--content-tab-query-pane", ContentTab)
-            params_tab.update(
-                "Query[cyan b]•[/]" if self.params_table.row_count else "Query"
-            )
-        except NoMatches:
-            pass
-        try:
-            path_tab = self.query_one("#--content-tab-path-pane", ContentTab)
-            path_tab.update(
-                "Path[cyan b]•[/]" if self.path_params_table.row_count else "Path"
-            )
-        except NoMatches:
-            pass
-        try:
-            body_tab = self.query_one("#--content-tab-body-pane", ContentTab)
-            has_body = bool(
-                self.request_body_text_area.text
-                or self.request_editor.form_editor.table.row_count
-            )
-            body_tab.update("Body[cyan b]•[/]" if has_body else "Body")
-        except NoMatches:
-            pass
 
     def _sync_path_params_from_url(
         self, preferred_values: dict[str, str] | None = None
@@ -1040,11 +1184,6 @@ class MainScreen(Screen[None]):
                         value=request_body.content_type,
                     )
                 )
-        try:
-            presets = self.request_editor.preset_editor.get_presets()
-        except NoMatches:
-            presets = []
-
         return RequestModel(
             name=self.request_metadata.request_name,
             path=open_request.path if open_request else None,
@@ -1062,7 +1201,6 @@ class MainScreen(Screen[None]):
                 else []
             ),
             scripts=self.request_scripts.to_model(),
-            presets=presets,
             **request_editor_args,
         )
 
@@ -1129,11 +1267,6 @@ class MainScreen(Screen[None]):
         self.selected_method = request_model.method
         self.method_selector.value = request_model.method
         self.url_input.value = str(request_model.url)
-
-        try:
-            self.request_editor.preset_editor.set_presets(request_model.presets)
-        except NoMatches:
-            pass
         self.params_table.replace_all_rows(
             ((param.name, param.value) for param in request_model.params),
             (param.enabled for param in request_model.params),
@@ -1181,6 +1314,14 @@ class MainScreen(Screen[None]):
         self.request_options.load_options(request_model.options)
         self.request_auth.load_auth(request_model.auth)
         self.request_scripts.load_scripts(request_model.scripts)
+
+        # Populate the response examples list in the response area so that
+        # users can switch between the latest response and saved examples.
+        self.response_area.response_examples = list(
+            request_model.response_examples or []
+        )
+        # Reset viewed example when switching requests.
+        self.response_area.viewed_example = None
 
     def action_toggle_jump_mode(self) -> None:
         self._jumping = not self._jumping

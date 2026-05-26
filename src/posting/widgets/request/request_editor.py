@@ -10,7 +10,6 @@ from posting.collection import RequestBody
 from posting.widgets.request.form_editor import FormEditor
 
 from posting.widgets.request.header_editor import HeaderEditor
-from posting.widgets.request.preset_editor import PresetEditor
 from posting.widgets.request.query_editor import QueryStringEditor
 from posting.widgets.request.request_auth import RequestAuth
 from posting.widgets.request.request_body import RequestBodyEditor
@@ -40,7 +39,6 @@ class RequestEditor(Vertical):
         app = cast("Posting", self.app)
         with Vertical() as vertical:
             vertical.border_title = "Request"
-            yield PresetEditor(id="preset-editor")
             with RequestEditorTabbedContent():
                 with TabPane("Headers", id="headers-pane"):
                     yield HeaderEditor()
@@ -87,10 +85,6 @@ class RequestEditor(Vertical):
     @property
     def query_editor(self) -> QueryStringEditor:
         return self.query_one(QueryStringEditor)
-
-    @property
-    def preset_editor(self) -> PresetEditor:
-        return self.query_one("#preset-editor", PresetEditor)
 
     def to_request_model_args(self) -> dict[str, Any]:
         """Returns a dictionary containing the arguments that should be

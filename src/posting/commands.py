@@ -72,6 +72,41 @@ class PostingProvider(Provider):
                         True,
                     ),
                 )
+
+            # Response example commands - only useful when a request is open.
+            if screen.collection_tree.currently_open is not None:
+                commands_to_show.append(
+                    (
+                        "response: save as example",
+                        screen.action_save_response_as_example,
+                        "Save the current response as a named example for this request",
+                        True,
+                    ),
+                )
+                commands_to_show.append(
+                    (
+                        "response: show saved example",
+                        screen.action_show_saved_example,
+                        "Display the first saved response example",
+                        True,
+                    ),
+                )
+                commands_to_show.append(
+                    (
+                        "response: show latest",
+                        screen.action_show_latest_response,
+                        "Return to viewing the latest live response",
+                        True,
+                    ),
+                )
+                commands_to_show.append(
+                    (
+                        "response: delete example",
+                        screen.action_delete_response_example,
+                        "Delete the selected example from the response history",
+                        True,
+                    ),
+                )
             # Change the available commands depending on what is currently
             # maximized on the main screen.
             expand_section_callback: IgnoreReturnCallbackType = partial[None](

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from datetime import datetime, timezone
 from functools import total_ordering
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
@@ -130,59 +131,6 @@ class RequestBody(BaseModel):
         return httpx_args
 
 
-class Preset(BaseModel):
-    """A named set of request parameters (query, headers, body) that can be
-    quickly swapped while composing a request."""
-
-    name: str = Field(default="")
-    """A human-readable label for the preset."""
-
-    params: list[QueryParam] = Field(default_factory=list)
-    """Query parameters to apply when this preset is active."""
-
-    headers: list[Header] = Field(default_factory=list)
-    """Headers to apply when this preset is active."""
-
-    body: RequestBody | None = Field(default=None)
-    """Body to apply when this preset is active (may be text or form data)."""
-
-    def load_into(self, request: "RequestModel") -> None:
-        """Apply this preset's values into a request model in place."""
-        request.params = [p.model_copy(deep=True) for p in self.params]
-        request.headers = [h.model_copy(deep=True) for h in self.headers]
-        if self.body is None:
-            request.body = None
-        else:
-            request.body = RequestBody(
-                content=self.body.content,
-                form_data=(
-                    [f.model_copy(deep=True) for f in self.body.form_data]
-                    if self.body.form_data is not None
-                    else None
-                ),
-            )
-
-    @classmethod
-    def from_request(cls, name: str, request: "RequestModel") -> "Preset":
-        """Capture the current query / headers / body of a request as a new preset."""
-        body: RequestBody | None = None
-        if request.body is not None:
-            body = RequestBody(
-                content=request.body.content,
-                form_data=(
-                    [f.model_copy(deep=True) for f in request.body.form_data]
-                    if request.body.form_data is not None
-                    else None
-                ),
-            )
-        return cls(
-            name=name,
-            params=[p.model_copy(deep=True) for p in request.params],
-            headers=[h.model_copy(deep=True) for h in request.headers],
-            body=body,
-        )
-
-
 def request_sort_key(request: RequestModel) -> tuple[int, str]:
     method_order = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
     return (method_order.get(request.method.upper(), 5), request.name)
@@ -202,6 +150,89 @@ class Scripts(BaseModel):
 
     on_response: str | None = Field(default=None)
     """A relative path to a script that will be run after the response is received."""
+
+
+class ResponseExample(BaseModel):
+    """A saved snapshot of an HTTP response, associated with a request.
+
+    Examples are intended to document expected responses (status, headers,
+    body) alongside the request, so that users can compare the most recent
+    response against a known-good example even after reopening the app.
+    """
+
+    name: str = Field(default="")
+    """A user-supplied label for the example (e.g. "success", "not found")."""
+
+    description: str = Field(default="")
+    """Optional additional notes describing this example."""
+
+    status_code: int = Field(default=0)
+    """The HTTP status code of the captured response.
+
+    Defaults to 0 so that `model_dump(exclude_defaults=True)` still
+    persists the real status code captured from the response.
+    """
+
+    reason_phrase: str = Field(default="")
+    """The HTTP reason phrase of the captured response.
+
+    Defaults to the empty string so that `model_dump(exclude_defaults=True)`
+    still persists the real reason phrase captured from the response.
+    """
+
+    headers: list[Header] = Field(default_factory=list)
+    """The response headers at the moment the example was captured."""
+
+    body: str = Field(default="")
+    """The response body at the moment the example was captured.
+
+    We store the body as a string (the text representation of the response)
+    so that it can be rendered in the UI without needing to decode bytes.
+    """
+
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
+    )
+    """Timestamp indicating when the example was captured.
+
+    Stored as naive UTC so the YAML serialization is human-readable.
+    """
+
+    @classmethod
+    def from_httpx(
+        cls,
+        response: httpx.Response,
+        *,
+        name: str = "",
+        description: str = "",
+    ) -> "ResponseExample":
+        """Build a ResponseExample from an httpx.Response.
+
+        Args:
+            response: The response to snapshot.
+            name: An optional name supplied by the user.
+            description: An optional description supplied by the user.
+
+        Returns:
+            A new ResponseExample populated from the response.
+        """
+        headers = [
+            Header(name=name, value=value)
+            for name, value in response.headers.items()
+        ]
+        return cls(
+            name=name,
+            description=description,
+            status_code=response.status_code,
+            reason_phrase=response.reason_phrase or "",
+            headers=headers,
+            body=response.text,
+        )
+
+    @property
+    def is_success(self) -> bool:
+        """True if the captured response indicates success (2xx)."""
+        return 200 <= self.status_code < 300
 
 
 @total_ordering
@@ -255,8 +286,15 @@ class RequestModel(BaseModel):
     options: Options = Field(default_factory=Options)
     """The options for the request."""
 
-    presets: list[Preset] = Field(default_factory=list)
-    """Named presets for query / headers / body combinations."""
+    response_examples: list["ResponseExample"] = Field(default_factory=list)
+    """Saved examples of responses for this request.
+
+    Users can snapshot a response (status, headers, body) so that it is
+    persisted alongside the request. These are useful for:
+      * reviewing historical responses after reopening the app
+      * comparing the latest response against a known-good example
+      * documenting expected responses alongside the request
+    """
 
     def apply_template(self, variables: dict[str, Any]) -> None:
         """Apply the template to the request model."""
