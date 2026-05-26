@@ -31,7 +31,10 @@ from posting.collection import (
     QueryParam,
     RequestBody,
     RequestModel,
+    RequestOrganizeInfo,
 )
+from posting.collection_organizer import set_organize_info
+from posting.save_request import generate_request_filename
 
 
 from rich.console import Console
@@ -446,6 +449,45 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
                 url=f"${{BASE_URL}}{path}",
             )
 
+            if operation.summary and operation.tags:
+                tag = operation.tags[0]
+                tag_collection = tag_collections.get(tag)
+                if tag_collection is None:
+                    tag_collection = Collection(
+                        path=spec_path.parent,
+                        name=tag,
+                    )
+                    tag_collections[tag] = tag_collection
+                    main_collection.children.append(tag_collection)
+
+                request_path = (
+                    tag_collection.path
+                    / f"{generate_request_filename(request.name)}.posting.yaml"
+                )
+                request.path = request_path
+                tag_collection.requests.append(request)
+
+                organize_info = RequestOrganizeInfo(
+                    source_type="openapi",
+                    tags=operation.tags or [],
+                    import_source=str(spec_path),
+                )
+                set_organize_info(main_collection, request_path, organize_info)
+            else:
+                request_path = (
+                    main_collection.path
+                    / f"{generate_request_filename(request.name)}.posting.yaml"
+                )
+                request.path = request_path
+                main_collection.requests.append(request)
+
+                organize_info = RequestOrganizeInfo(
+                    source_type="openapi",
+                    tags=operation.tags or [],
+                    import_source=str(spec_path),
+                )
+                set_organize_info(main_collection, request_path, organize_info)
+
             # Add auth
             for security in operation.security or []:
                 for scheme_name, _scopes in security.items():
@@ -506,20 +548,6 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
                     ).items():
                         form_data.append(FormItem(name=prop_name, value=""))
                     request.body = RequestBody(form_data=form_data)
-
-            if operation.summary and operation.tags:
-                tag = operation.tags[0]
-                tag_collection = tag_collections.get(tag)
-                if tag_collection is None:
-                    tag_collection = Collection(
-                        path=spec_path.parent,
-                        name=tag,
-                    )
-                    tag_collections[tag] = tag_collection
-                    main_collection.children.append(tag_collection)
-                tag_collection.requests.append(request)
-            else:
-                main_collection.requests.append(request)
 
     console.print(f"Imported {len(main_collection.requests)} requests.")
     return main_collection

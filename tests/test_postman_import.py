@@ -1,5 +1,13 @@
 from pathlib import Path
-from posting.collection import Collection, Options, QueryParam, RequestModel, Scripts
+from posting.collection import (
+    Collection,
+    CollectionMetadata,
+    Options,
+    QueryParam,
+    RequestModel,
+    RequestOrganizeInfo,
+    Scripts,
+)
 from posting.importing.postman import Variable, import_postman_spec
 
 
@@ -8,6 +16,23 @@ def test_import_postman_spec():
     collection, postman_collection = import_postman_spec(
         spec_path="tests/sample-importable-collections/test-postman-collection.json",
         output_path="foo/bar/baz",
+    )
+
+    expected_metadata = CollectionMetadata(
+        organize_index={
+            "Users/get-users.posting.yaml": RequestOrganizeInfo(
+                source_type="postman",
+                original_directory="Users",
+                import_source="tests/sample-importable-collections/test-postman-collection.json",
+            ),
+            "Users/User Details/get-user.posting.yaml": RequestOrganizeInfo(
+                source_type="postman",
+                original_directory="Users/User Details",
+                import_source="tests/sample-importable-collections/test-postman-collection.json",
+            ),
+        },
+        favorites=[],
+        recent=[],
     )
 
     assert collection == Collection(
@@ -24,7 +49,7 @@ def test_import_postman_spec():
                         description="",
                         method="GET",
                         url="$HOST/api/users",
-                        path=Path("foo/bar/baz/Users/GetUsers.posting.yaml"),
+                        path=Path("foo/bar/baz/Users/get-users.posting.yaml"),
                         body=None,
                         auth=None,
                         headers=[],
@@ -61,7 +86,7 @@ def test_import_postman_spec():
                                 method="GET",
                                 url="$BASE_URL/users/{id}",
                                 path=Path(
-                                    "foo/bar/baz/Users/User Details/GetUser.posting.yaml"
+                                    "foo/bar/baz/Users/User Details/get-user.posting.yaml"
                                 ),
                                 body=None,
                                 auth=None,
@@ -89,6 +114,7 @@ def test_import_postman_spec():
             )
         ],
         readme="# Test API\n\nA test API\n\nVersion: 2.0.0",
+        metadata=expected_metadata,
     )
 
     assert postman_collection.variable == [

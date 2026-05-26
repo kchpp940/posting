@@ -151,6 +151,35 @@ class Scripts(BaseModel):
     """A relative path to a script that will be run after the response is received."""
 
 
+class RequestOrganizeInfo(BaseModel):
+    """Organize metadata for a single request, stored at collection level."""
+
+    source_type: Literal["openapi", "postman", "manual"] | None = Field(default=None)
+    """The source type from which the request was imported."""
+
+    tags: list[str] = Field(default_factory=list)
+    """Tags from OpenAPI specification (first tag used for grouping)."""
+
+    original_directory: str | None = Field(default=None)
+    """Original directory path from Postman import or initial import."""
+
+    import_source: str | None = Field(default=None)
+    """Original import source file path."""
+
+
+class CollectionMetadata(BaseModel):
+    """Metadata stored at collection level, not in individual request files."""
+
+    organize_index: dict[str, RequestOrganizeInfo] = Field(default_factory=dict)
+    """Maps request relative path to its organize metadata."""
+
+    favorites: list[str] = Field(default_factory=list)
+    """List of favorite request relative paths."""
+
+    recent: list[str] = Field(default_factory=list)
+    """Recently used request relative paths (most recent first)."""
+
+
 @total_ordering
 class RequestModel(BaseModel):
     name: str = Field(default="")
@@ -430,6 +459,7 @@ class Collection(BaseModel):
     requests: list[RequestModel] = Field(default_factory=list)
     children: list[Collection] = Field(default_factory=list)
     readme: str | None = Field(default=None)
+    metadata: CollectionMetadata = Field(default_factory=CollectionMetadata)
 
     @classmethod
     def from_openapi_spec(
@@ -535,19 +565,108 @@ class Collection(BaseModel):
             for child in collection.children:
                 sort_collection(child)
 
+        metadata_path = directory_path / ".posting.collection.yaml"
+        if metadata_path.exists():
+            try:
+                with open(metadata_path, "r", encoding="utf-8") as f:
+                    metadata_data = load(f, Loader=Loader)
+                    root_collection.metadata = CollectionMetadata(**metadata_data)
+            except Exception as e:
+                print(f"Failed to load collection metadata: {e}")
+
         sort_collection(root_collection)
         return root_collection
 
-    def save_to_disk(self, path: Path) -> None:
-        """Save the collection to a directory on disk."""
+    def save_metadata(self, path: Path) -> None:
+        """Save collection metadata to disk (only for root collection)."""
+        metadata_path = path / ".posting.collection.yaml"
+        try:
+            metadata_dict = self.metadata.model_dump(exclude_defaults=False)
+            yaml_content = dump(
+                metadata_dict,
+                None,
+                sort_keys=False,
+                allow_unicode=True,
+            )
+            metadata_path.write_text(yaml_content, encoding="utf-8")
+        except Exception as e:
+            print(f"Failed to save collection metadata: {e}")
+
+    def save_to_disk(self, path: Path, is_root: bool = True) -> None:
+        """Save the collection to a directory on disk.
+
+        Args:
+            path: The directory path to save to.
+            is_root: If True, this is the root collection and metadata should be saved.
+        """
         if self.readme:
             readme_path = path / "README.md"
             readme_path.write_text(self.readme)
             rich.print(f"Saved collection README to {str(readme_path)!r}.")
+
+        if is_root:
+            self.save_metadata(path)
+
         for request in self.requests:
-            request.save_to_disk(path / f"{request.name}.posting.yaml")
+            if request.path:
+                request.save_to_disk(request.path)
+            else:
+                file_stem = generate_request_filename(request.name)
+                request.save_to_disk(path / f"{file_stem}.posting.yaml")
         for child in self.children:
-            child.save_to_disk(path / child.name)
+            child.save_to_disk(path / child.name, is_root=False)
+
+    def get_organize_info(self, request_path: Path | str) -> RequestOrganizeInfo | None:
+        """Get organize metadata for a request by its path."""
+        rel_path = str(request_path)
+        if isinstance(request_path, Path):
+            try:
+                rel_path = str(request_path.relative_to(self.path))
+            except ValueError:
+                pass
+        return self.metadata.organize_index.get(rel_path)
+
+    def set_organize_info(
+        self, request_path: Path | str, info: RequestOrganizeInfo
+    ) -> None:
+        """Set organize metadata for a request by its path."""
+        rel_path = str(request_path)
+        if isinstance(request_path, Path):
+            try:
+                rel_path = str(request_path.relative_to(self.path))
+            except ValueError:
+                pass
+        self.metadata.organize_index[rel_path] = info
+
+    def update_request_path_in_metadata(
+        self, old_path: Path | str, new_path: Path | str
+    ) -> None:
+        """Update request path in all metadata indexes (organize, favorites, recent)."""
+        old_rel = str(old_path)
+        new_rel = str(new_path)
+        if isinstance(old_path, Path):
+            try:
+                old_rel = str(old_path.relative_to(self.path))
+            except ValueError:
+                pass
+        if isinstance(new_path, Path):
+            try:
+                new_rel = str(new_path.relative_to(self.path))
+            except ValueError:
+                pass
+
+        if old_rel in self.metadata.organize_index:
+            self.metadata.organize_index[new_rel] = self.metadata.organize_index.pop(
+                old_rel
+            )
+
+        if old_rel in self.metadata.favorites:
+            idx = self.metadata.favorites.index(old_rel)
+            self.metadata.favorites[idx] = new_rel
+
+        if old_rel in self.metadata.recent:
+            idx = self.metadata.recent.index(old_rel)
+            self.metadata.recent[idx] = new_rel
 
 
 def load_request_from_yaml(file_path: str) -> RequestModel:

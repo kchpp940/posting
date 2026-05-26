@@ -17,8 +17,11 @@ from posting.collection import (
     QueryParam,
     RequestBody,
     RequestModel,
+    RequestOrganizeInfo,
     HttpRequestMethod,
 )
+from posting.collection_organizer import set_organize_info
+from posting.save_request import generate_request_filename
 
 
 class Variable(BaseModel):
@@ -176,8 +179,15 @@ def format_request(name: str, request: PostmanRequest) -> RequestModel:
 
 
 def process_item(
-    item: RequestItem, parent_collection: Collection, base_path: Path
+    item: RequestItem,
+    parent_collection: Collection,
+    root_collection: Collection,
+    base_path: Path,
+    spec_path: Path,
+    original_dir_parts: list[str] | None = None,
 ) -> None:
+    current_dir_parts = original_dir_parts or []
+
     if item.item is not None:
         # This is a folder - create a subcollection
         child_path = base_path / item.name
@@ -186,18 +196,32 @@ def process_item(
 
         # Process items in this folder
         for sub_item in item.item:
-            process_item(sub_item, child_collection, child_path)
+            process_item(
+                sub_item,
+                child_collection,
+                root_collection,
+                child_path,
+                spec_path,
+                current_dir_parts + [item.name],
+            )
 
     if item.request is not None:
         # This is a request - add it to the current collection
-        file_name = "".join(
-            word.capitalize()
-            for word in re.sub(r"[^A-Za-z0-9\.]+", " ", item.name).split()
-        )
         request = format_request(item.name, item.request)
-        request_path = parent_collection.path / f"{file_name}.posting.yaml"
+        file_stem = generate_request_filename(request.name)
+        request_path = parent_collection.path / f"{file_stem}.posting.yaml"
         request.path = request_path
         parent_collection.requests.append(request)
+
+        # Set organize metadata with original directory structure from Postman
+        # Stored at ROOT collection level using unified helper
+        original_directory = "/".join(current_dir_parts) if current_dir_parts else None
+        organize_info = RequestOrganizeInfo(
+            source_type="postman",
+            original_directory=original_directory,
+            import_source=str(spec_path),
+        )
+        set_organize_info(root_collection, request_path, organize_info)
 
 
 def import_postman_spec(
@@ -229,6 +253,6 @@ def import_postman_spec(
     main_collection.readme = main_collection.generate_readme(info)
 
     for item in spec.item:
-        process_item(item, main_collection, base_dir)
+        process_item(item, main_collection, main_collection, base_dir, spec_path)
 
     return main_collection, spec

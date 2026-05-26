@@ -10,10 +10,8 @@ class RichLogIO(StringIO):
         self.rich_log: RichLog = rich_log
         self.stream_type: Literal["stdout", "stderr"] = stream_type
         self._buffer: str = ""
-        self._captured: str = ""
 
     def write(self, s: str) -> int:
-        self._captured += s
         lines = (self._buffer + s).splitlines(True)
         self._buffer = ""
         for line in lines:
@@ -34,23 +32,6 @@ class RichLogIO(StringIO):
             self._flush_line(self._buffer)
             self._buffer = ""
         super().flush()
-
-    def get_captured(self) -> str:
-        return self._captured
-
-
-class CapturingStringIO(StringIO):
-    def __init__(self, stream_type: Literal["stdout", "stderr"]):
-        super().__init__()
-        self.stream_type = stream_type
-        self._captured: str = ""
-
-    def write(self, s: str) -> int:
-        self._captured += s
-        return super().write(s)
-
-    def get_captured(self) -> str:
-        return self._captured
 
 
 class PostingRichLog(RichLog):

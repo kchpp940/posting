@@ -105,7 +105,15 @@ def locate(thing_to_locate: str) -> None:
 @click.option(
     "--type", "-t", default="openapi", help="Specify spec type [openapi, postman]"
 )
-def import_spec(spec_path: str, output: str | None, type: str) -> None:
+@click.option(
+    "--organize",
+    type=click.Choice(["tag", "method", "host", "original"]),
+    default=None,
+    help="Organize imported requests by the given strategy",
+)
+def import_spec(
+    spec_path: str, output: str | None, type: str, organize: str | None
+) -> None:
     """Import an OpenAPI specification into a Posting collection."""
     console = Console()
     console.print(
@@ -158,6 +166,40 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
         console.print(
             f"Successfully imported {spec_type!r} spec to {str(output_path)!r}"
         )
+
+        if organize:
+            from posting.collection_organizer import (
+                execute_organize,
+                generate_organize_preview,
+                remove_empty_directories,
+                resolve_conflicts,
+            )
+
+            # Reload collection from disk to get accurate paths
+            from posting.collection import Collection
+
+            collection = Collection.from_directory(str(output_path))
+            preview = generate_organize_preview(collection, organize)  # type: ignore[arg-type]
+
+            if preview.has_conflicts:
+                console.print(
+                    f"Resolving {len(preview.conflicts)} conflict(s)...",
+                    style="yellow",
+                )
+                resolve_conflicts(preview)
+
+            if preview.total_moves > 0:
+                results = execute_organize(preview, collection)
+                remove_empty_directories(output_path)
+                console.print(
+                    f"Organized {len(results)} request(s) by {organize!r}.",
+                    style="green",
+                )
+            else:
+                console.print(
+                    "All requests are already in the correct location.",
+                    style="dim",
+                )
     except Exception:
         console.print("An error occurred during the import process.", style="red")
         console.print(
