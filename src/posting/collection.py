@@ -1,5 +1,4 @@
 from __future__ import annotations
-import time
 from functools import total_ordering
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
@@ -131,6 +130,59 @@ class RequestBody(BaseModel):
         return httpx_args
 
 
+class Preset(BaseModel):
+    """A named set of request parameters (query, headers, body) that can be
+    quickly swapped while composing a request."""
+
+    name: str = Field(default="")
+    """A human-readable label for the preset."""
+
+    params: list[QueryParam] = Field(default_factory=list)
+    """Query parameters to apply when this preset is active."""
+
+    headers: list[Header] = Field(default_factory=list)
+    """Headers to apply when this preset is active."""
+
+    body: RequestBody | None = Field(default=None)
+    """Body to apply when this preset is active (may be text or form data)."""
+
+    def load_into(self, request: "RequestModel") -> None:
+        """Apply this preset's values into a request model in place."""
+        request.params = [p.model_copy(deep=True) for p in self.params]
+        request.headers = [h.model_copy(deep=True) for h in self.headers]
+        if self.body is None:
+            request.body = None
+        else:
+            request.body = RequestBody(
+                content=self.body.content,
+                form_data=(
+                    [f.model_copy(deep=True) for f in self.body.form_data]
+                    if self.body.form_data is not None
+                    else None
+                ),
+            )
+
+    @classmethod
+    def from_request(cls, name: str, request: "RequestModel") -> "Preset":
+        """Capture the current query / headers / body of a request as a new preset."""
+        body: RequestBody | None = None
+        if request.body is not None:
+            body = RequestBody(
+                content=request.body.content,
+                form_data=(
+                    [f.model_copy(deep=True) for f in request.body.form_data]
+                    if request.body.form_data is not None
+                    else None
+                ),
+            )
+        return cls(
+            name=name,
+            params=[p.model_copy(deep=True) for p in request.params],
+            headers=[h.model_copy(deep=True) for h in request.headers],
+            body=body,
+        )
+
+
 def request_sort_key(request: RequestModel) -> tuple[int, str]:
     method_order = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
     return (method_order.get(request.method.upper(), 5), request.name)
@@ -202,6 +254,9 @@ class RequestModel(BaseModel):
 
     options: Options = Field(default_factory=Options)
     """The options for the request."""
+
+    presets: list[Preset] = Field(default_factory=list)
+    """Named presets for query / headers / body combinations."""
 
     def apply_template(self, variables: dict[str, Any]) -> None:
         """Apply the template to the request model."""
@@ -425,40 +480,12 @@ class APIInfo(BaseModel):
     version: str
 
 
-METADATA_FILENAME = ".posting-meta.yaml"
-MAX_RECENT_ITEMS = 10
-
-
-class CollectionMetadata(BaseModel):
-    favorites: list[str] = Field(default_factory=list)
-    recent: list[tuple[str, float]] = Field(default_factory=list)
-
-    def save_to_disk(self, collection_path: Path) -> None:
-        metadata_path = collection_path / METADATA_FILENAME
-        content = self.model_dump(exclude_defaults=True)
-        yaml_content = dump(content, None, sort_keys=False, allow_unicode=True)
-        metadata_path.write_text(yaml_content, encoding="utf-8")
-
-    @classmethod
-    def load_from_disk(cls, collection_path: Path) -> "CollectionMetadata":
-        metadata_path = collection_path / METADATA_FILENAME
-        if not metadata_path.exists():
-            return cls()
-        try:
-            with open(metadata_path, "r", encoding="utf-8") as file:
-                data = load(file, Loader=Loader)
-                return cls(**data) if data else cls()
-        except Exception:
-            return cls()
-
-
 class Collection(BaseModel):
     path: Path
     name: str = Field(default="__default__")
     requests: list[RequestModel] = Field(default_factory=list)
     children: list[Collection] = Field(default_factory=list)
     readme: str | None = Field(default=None)
-    metadata: CollectionMetadata = Field(default_factory=CollectionMetadata)
 
     @classmethod
     def from_openapi_spec(
@@ -506,129 +533,6 @@ class Collection(BaseModel):
 
         return readme.strip()
 
-    def _get_relative_path(self, request_path: Path) -> str:
-        """Get the relative path of a request from the collection root."""
-        return str(request_path.resolve().relative_to(self.path.resolve()))
-
-    def is_favorite(self, request: RequestModel) -> bool:
-        """Check if a request is in the favorites list."""
-        if request.path is None:
-            return False
-        rel_path = self._get_relative_path(request.path)
-        return rel_path in self.metadata.favorites
-
-    def add_favorite(self, request: RequestModel) -> bool:
-        """Add a request to favorites. Returns True if added, False if already present."""
-        if request.path is None:
-            return False
-        rel_path = self._get_relative_path(request.path)
-        if rel_path in self.metadata.favorites:
-            return False
-        self.metadata.favorites.append(rel_path)
-        self.prune_metadata()
-        self.save_metadata()
-        return True
-
-    def remove_favorite(self, request: RequestModel) -> bool:
-        """Remove a request from favorites. Returns True if removed, False if not present."""
-        if request.path is None:
-            return False
-        rel_path = self._get_relative_path(request.path)
-        if rel_path not in self.metadata.favorites:
-            return False
-        self.metadata.favorites.remove(rel_path)
-        self.prune_metadata()
-        self.save_metadata()
-        return True
-
-    def toggle_favorite(self, request: RequestModel) -> bool:
-        """Toggle favorite status. Returns True if now favorited, False otherwise."""
-        if self.is_favorite(request):
-            self.remove_favorite(request)
-            return False
-        else:
-            self.add_favorite(request)
-            return True
-
-    def add_recent(self, request: RequestModel) -> None:
-        """Add a request to the recent list (most recent first)."""
-        if request.path is None:
-            return
-        rel_path = self._get_relative_path(request.path)
-        self.metadata.recent = [(p, t) for p, t in self.metadata.recent if p != rel_path]
-        self.metadata.recent.insert(0, (rel_path, time.time()))
-        self.metadata.recent = self.metadata.recent[:MAX_RECENT_ITEMS]
-        self.prune_metadata()
-        self.save_metadata()
-
-    def valid_metadata_view(self) -> tuple[list[RequestModel], list[RequestModel]]:
-        """Return filtered (favorites, recent) lists without modifying memory.
-        QuickAccess reads this view to avoid relying on dirty metadata.
-        """
-        all_requests = self._get_all_requests()
-        path_to_request = {self._get_relative_path(req.path): req for req in all_requests if req.path}
-
-        favorites = [path_to_request[p] for p in self.metadata.favorites if p in path_to_request]
-        recent = [path_to_request[p] for p, _ in self.metadata.recent if p in path_to_request]
-
-        return favorites, recent
-
-    def get_favorite_requests(self) -> list[RequestModel]:
-        """Get all favorite requests in order, filtering out invalid entries."""
-        favorites, _ = self.valid_metadata_view()
-        return favorites
-
-    def get_recent_requests(self) -> list[RequestModel]:
-        """Get all recent requests in order, filtering out invalid entries."""
-        _, recent = self.valid_metadata_view()
-        return recent
-
-    def _get_all_requests(self) -> list[RequestModel]:
-        """Get all requests in the collection tree."""
-        requests = list(self.requests)
-        for child in self.children:
-            requests.extend(child._get_all_requests())
-        return requests
-
-    def update_request_path(self, old_path: Path, new_path: Path) -> None:
-        """Update the path in favorites and recent lists when a request is renamed or moved."""
-        old_rel = self._get_relative_path(old_path)
-        new_rel = self._get_relative_path(new_path)
-        self.metadata.favorites = [new_rel if p == old_rel else p for p in self.metadata.favorites]
-        self.metadata.recent = [(new_rel if p == old_rel else p, t) for p, t in self.metadata.recent]
-        self.prune_metadata()
-        self.save_metadata()
-
-    def remove_request_paths(self, paths: list[Path]) -> None:
-        """Remove paths from favorites and recent lists when requests are deleted."""
-        rel_paths_to_remove = {self._get_relative_path(p) for p in paths}
-        self.metadata.favorites = [p for p in self.metadata.favorites if p not in rel_paths_to_remove]
-        self.metadata.recent = [(p, t) for p, t in self.metadata.recent if p not in rel_paths_to_remove]
-        self.prune_metadata()
-        self.save_metadata()
-
-    def save_metadata(self) -> None:
-        """Save the metadata to disk."""
-        self.metadata.save_to_disk(self.path)
-
-    def prune_metadata(self) -> bool:
-        """Remove invalid paths from favorites and recent lists (memory only, no save).
-        Returns True if any changes were made. Call this only on real mutations.
-        """
-        all_requests = self._get_all_requests()
-        valid_paths = {self._get_relative_path(req.path) for req in all_requests if req.path}
-
-        original_favorites = self.metadata.favorites.copy()
-        original_recent = self.metadata.recent.copy()
-
-        self.metadata.favorites = [p for p in self.metadata.favorites if p in valid_paths]
-        self.metadata.recent = [(p, t) for p, t in self.metadata.recent if p in valid_paths]
-
-        changed = (self.metadata.favorites != original_favorites or
-                   self.metadata.recent != original_recent)
-
-        return changed
-
     @classmethod
     def from_directory(cls, directory: str) -> Collection:
         """Load all request models into a tree structure from a directory containing .posting.yaml files.
@@ -647,11 +551,7 @@ class Collection(BaseModel):
 
         request_files = directory_path.rglob("*.posting.yaml")
         collection_name = directory_path.name
-        root_collection = Collection(
-            name=collection_name,
-            path=directory_path,
-            metadata=CollectionMetadata.load_from_disk(directory_path),
-        )
+        root_collection = Collection(name=collection_name, path=directory_path)
 
         for file_path in request_files:
             try:
