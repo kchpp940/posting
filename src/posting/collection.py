@@ -1,20 +1,13 @@
 from __future__ import annotations
 from functools import total_ordering
-from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
-from string import Template
-from typing import Any, Literal, get_args
-import httpx
+from typing import Literal, get_args
 from pydantic import BaseModel, Field, HttpUrl
 import rich
 import os
 from textual import log
-from posting.auth import HttpxBearerTokenAuth
-from posting.tuple_to_multidict import tuples_to_dict
-from posting.variables import SubstitutionError
 from posting.version import VERSION
 from posting.yaml import dump, load, Loader
-from posting.urls import ensure_protocol, substitute_path_params
 
 HttpRequestMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 VALID_HTTP_METHODS = get_args(HttpRequestMethod)
@@ -25,18 +18,6 @@ class Auth(BaseModel):
     basic: BasicAuth | None = Field(default=None)
     digest: DigestAuth | None = Field(default=None)
     bearer_token: BearerTokenAuth | None = Field(default=None)
-
-    def to_httpx_auth(self) -> httpx.Auth | None:
-        if self.type == "basic":
-            assert self.basic is not None
-            return httpx.BasicAuth(self.basic.username, self.basic.password)
-        elif self.type == "digest":
-            assert self.digest is not None
-            return httpx.DigestAuth(self.digest.username, self.digest.password)
-        elif self.type == "bearer_token":
-            assert self.bearer_token is not None
-            return HttpxBearerTokenAuth(self.bearer_token.token)
-        return None
 
     @classmethod
     def basic_auth(cls, username: str, password: str) -> Auth:
@@ -95,10 +76,6 @@ class Cookie(BaseModel):
     value: str
     enabled: bool = Field(default=True)
 
-    @classmethod
-    def from_httpx(cls, cookies: httpx.Cookies) -> list[Cookie]:
-        return [Cookie(name=name, value=value) for name, value in cookies.items()]
-
 
 class Options(BaseModel):
     follow_redirects: bool = Field(default=True)
@@ -117,17 +94,6 @@ class RequestBody(BaseModel):
 
     content_type: str | None = Field(default=None, init=False)
     """We may set an additional header if the content type is known."""
-
-    def to_httpx_args(self) -> dict[str, Any]:
-        httpx_args: dict[str, Any] = {}
-        if self.content:
-            httpx_args["content"] = self.content
-        if self.form_data:
-            # Ensure we don't delete duplicate keys
-            httpx_args["data"] = tuples_to_dict(
-                [(item.name, item.value) for item in self.form_data if item.enabled]
-            )
-        return httpx_args
 
 
 def request_sort_key(request: RequestModel) -> tuple[int, str]:
@@ -149,35 +115,6 @@ class Scripts(BaseModel):
 
     on_response: str | None = Field(default=None)
     """A relative path to a script that will be run after the response is received."""
-
-
-class RequestOrganizeInfo(BaseModel):
-    """Organize metadata for a single request, stored at collection level."""
-
-    source_type: Literal["openapi", "postman", "manual"] | None = Field(default=None)
-    """The source type from which the request was imported."""
-
-    tags: list[str] = Field(default_factory=list)
-    """Tags from OpenAPI specification (first tag used for grouping)."""
-
-    original_directory: str | None = Field(default=None)
-    """Original directory path from Postman import or initial import."""
-
-    import_source: str | None = Field(default=None)
-    """Original import source file path."""
-
-
-class CollectionMetadata(BaseModel):
-    """Metadata stored at collection level, not in individual request files."""
-
-    organize_index: dict[str, RequestOrganizeInfo] = Field(default_factory=dict)
-    """Maps request relative path to its organize metadata."""
-
-    favorites: list[str] = Field(default_factory=list)
-    """List of favorite request relative paths."""
-
-    recent: list[str] = Field(default_factory=list)
-    """Recently used request relative paths (most recent first)."""
 
 
 @total_ordering
@@ -231,92 +168,6 @@ class RequestModel(BaseModel):
     options: Options = Field(default_factory=Options)
     """The options for the request."""
 
-    def apply_template(self, variables: dict[str, Any]) -> None:
-        """Apply the template to the request model."""
-        try:
-            # Resolve variables in path parameter values
-            if self.path_params:
-                for param in self.path_params:
-                    template = Template(param.value)
-                    param.value = template.substitute(variables)
-
-            # Resolve variables in URL and other fields
-            template = Template(self.url)
-            self.url = template.substitute(variables)
-
-            template = Template(self.description)
-            self.description = template.substitute(variables)
-            template = Template(self.options.proxy_url)
-            self.options.proxy_url = template.substitute(variables)
-
-            if self.body:
-                if self.body.content:
-                    template = Template(self.body.content)
-                    self.body.content = template.substitute(variables)
-                if self.body.form_data:
-                    for item in self.body.form_data:
-                        template = Template(item.name)
-                        item.name = template.substitute(variables)
-                        template = Template(item.value)
-                        item.value = template.substitute(variables)
-
-            for header in self.headers:
-                template = Template(header.name)
-                header.name = template.substitute(variables)
-                template = Template(header.value)
-                header.value = template.substitute(variables)
-            for param in self.params:
-                template = Template(param.name)
-                param.name = template.substitute(variables)
-                template = Template(param.value)
-                param.value = template.substitute(variables)
-
-            if self.auth is not None:
-                if self.auth.basic is not None:
-                    template = Template(self.auth.basic.username)
-                    self.auth.basic.username = template.substitute(variables)
-                    template = Template(self.auth.basic.password)
-                    self.auth.basic.password = template.substitute(variables)
-                if self.auth.digest is not None:
-                    template = Template(self.auth.digest.username)
-                    self.auth.digest.username = template.substitute(variables)
-                    template = Template(self.auth.digest.password)
-                    self.auth.digest.password = template.substitute(variables)
-                if self.auth.bearer_token is not None:
-                    template = Template(self.auth.bearer_token.token)
-                    self.auth.bearer_token.token = template.substitute(variables)
-            # After resolving variables, substitute path parameters into the URL and ensure protocol
-            if self.path_params:
-                substitutions = {p.name: p.value for p in self.path_params}
-                self.url = substitute_path_params(self.url, substitutions)
-
-            self.url = ensure_protocol(self.url)
-
-        except (KeyError, ValueError) as e:
-            raise SubstitutionError(f"Variable not defined: {e}")
-
-    def to_httpx(self, client: httpx.AsyncClient) -> httpx.Request:
-        """Convert the request model to an httpx request."""
-        headers = httpx.Headers(
-            [(header.name, header.value) for header in self.headers if header.enabled]
-        )
-        return client.build_request(
-            method=self.method,
-            url=self.url,
-            **(self.body.to_httpx_args() if self.body else {}),
-            headers=headers,
-            params=httpx.QueryParams(
-                [(param.name, param.value) for param in self.params if param.enabled]
-            ),
-            cookies=httpx.Cookies(
-                [
-                    (cookie.name, cookie.value)
-                    for cookie in self.cookies
-                    if cookie.enabled
-                ]
-            ),
-        )
-
     def save_to_disk(self, path: Path) -> None:
         """Save the request model to a YAML file."""
         content = self.model_dump(exclude_defaults=True, exclude_none=True)
@@ -337,86 +188,6 @@ class RequestModel(BaseModel):
                 log.warning(
                     f"Could not delete request {self.name!r} from disk: not found"
                 )
-
-    def to_curl(self, extra_args: str = "") -> str:
-        """Convert the request model to a cURL command.
-
-        Optionally supply extra arguments to insert into the command.
-
-        Args:
-            extra_args: A string of extra arguments to insert into the command.
-
-        Returns:
-            A string of the cURL command that can be used via the command line.
-        """
-        parts = ["curl"]
-        if extra_args:
-            parts.append(extra_args)
-
-        if self.method != "GET":
-            parts.append(f"-X {self.method}")
-
-        for header in self.headers:
-            if header.enabled:
-                parts.append(f"-H '{header.name}: {header.value}'")
-
-        parsed_url = urlparse(self.url)
-        existing_params = parse_qsl(parsed_url.query)
-        if self.params:
-            for param in self.params:
-                if param.enabled:
-                    existing_params.append((param.name, param.value))
-
-        new_query = urlencode(existing_params)
-        new_url = urlunparse(
-            (
-                parsed_url.scheme,
-                parsed_url.netloc,
-                parsed_url.path,
-                parsed_url.params,
-                new_query,
-                parsed_url.fragment,
-            )
-        )
-
-        if self.body and self.body.content:
-            parts.append(f"-d '{self.body.content}'")
-
-        if self.body and self.body.form_data:
-            for item in self.body.form_data:
-                if item.enabled:
-                    parts.append(f"-d '{item.name}={item.value}'")
-
-        if self.auth:
-            if self.auth.type == "basic" and self.auth.basic:
-                parts.append(
-                    f"-u '{self.auth.basic.username}:{self.auth.basic.password}'"
-                )
-            elif self.auth.type == "digest" and self.auth.digest:
-                parts.append(
-                    f"--digest -u '{self.auth.digest.username}:{self.auth.digest.password}'"
-                )
-
-        for cookie in self.cookies:
-            if cookie.enabled:
-                parts.append(f"--cookie '{cookie.name}={cookie.value}'")
-
-        if not self.options.follow_redirects:
-            parts.append("--no-location")
-
-        if not self.options.verify_ssl:
-            parts.append("--insecure")
-
-        if self.options.timeout != 5.0:  # Only add if not the default
-            parts.append(f"--max-time {self.options.timeout}")
-
-        if self.options.proxy_url:
-            parts.append(f"--proxy '{self.options.proxy_url}'")
-
-        parts.append(f"'{new_url}'")
-
-        # Join with newlines for better readability, similar to other tools
-        return " \\\n  ".join(parts)
 
     def __lt__(self, other: RequestModel) -> bool:
         return request_sort_key(self) < request_sort_key(other)
@@ -459,7 +230,6 @@ class Collection(BaseModel):
     requests: list[RequestModel] = Field(default_factory=list)
     children: list[Collection] = Field(default_factory=list)
     readme: str | None = Field(default=None)
-    metadata: CollectionMetadata = Field(default_factory=CollectionMetadata)
 
     @classmethod
     def from_openapi_spec(
@@ -565,108 +335,19 @@ class Collection(BaseModel):
             for child in collection.children:
                 sort_collection(child)
 
-        metadata_path = directory_path / ".posting.collection.yaml"
-        if metadata_path.exists():
-            try:
-                with open(metadata_path, "r", encoding="utf-8") as f:
-                    metadata_data = load(f, Loader=Loader)
-                    root_collection.metadata = CollectionMetadata(**metadata_data)
-            except Exception as e:
-                print(f"Failed to load collection metadata: {e}")
-
         sort_collection(root_collection)
         return root_collection
 
-    def save_metadata(self, path: Path) -> None:
-        """Save collection metadata to disk (only for root collection)."""
-        metadata_path = path / ".posting.collection.yaml"
-        try:
-            metadata_dict = self.metadata.model_dump(exclude_defaults=False)
-            yaml_content = dump(
-                metadata_dict,
-                None,
-                sort_keys=False,
-                allow_unicode=True,
-            )
-            metadata_path.write_text(yaml_content, encoding="utf-8")
-        except Exception as e:
-            print(f"Failed to save collection metadata: {e}")
-
-    def save_to_disk(self, path: Path, is_root: bool = True) -> None:
-        """Save the collection to a directory on disk.
-
-        Args:
-            path: The directory path to save to.
-            is_root: If True, this is the root collection and metadata should be saved.
-        """
+    def save_to_disk(self, path: Path) -> None:
+        """Save the collection to a directory on disk."""
         if self.readme:
             readme_path = path / "README.md"
             readme_path.write_text(self.readme)
             rich.print(f"Saved collection README to {str(readme_path)!r}.")
-
-        if is_root:
-            self.save_metadata(path)
-
         for request in self.requests:
-            if request.path:
-                request.save_to_disk(request.path)
-            else:
-                file_stem = generate_request_filename(request.name)
-                request.save_to_disk(path / f"{file_stem}.posting.yaml")
+            request.save_to_disk(path / f"{request.name}.posting.yaml")
         for child in self.children:
-            child.save_to_disk(path / child.name, is_root=False)
-
-    def get_organize_info(self, request_path: Path | str) -> RequestOrganizeInfo | None:
-        """Get organize metadata for a request by its path."""
-        rel_path = str(request_path)
-        if isinstance(request_path, Path):
-            try:
-                rel_path = str(request_path.relative_to(self.path))
-            except ValueError:
-                pass
-        return self.metadata.organize_index.get(rel_path)
-
-    def set_organize_info(
-        self, request_path: Path | str, info: RequestOrganizeInfo
-    ) -> None:
-        """Set organize metadata for a request by its path."""
-        rel_path = str(request_path)
-        if isinstance(request_path, Path):
-            try:
-                rel_path = str(request_path.relative_to(self.path))
-            except ValueError:
-                pass
-        self.metadata.organize_index[rel_path] = info
-
-    def update_request_path_in_metadata(
-        self, old_path: Path | str, new_path: Path | str
-    ) -> None:
-        """Update request path in all metadata indexes (organize, favorites, recent)."""
-        old_rel = str(old_path)
-        new_rel = str(new_path)
-        if isinstance(old_path, Path):
-            try:
-                old_rel = str(old_path.relative_to(self.path))
-            except ValueError:
-                pass
-        if isinstance(new_path, Path):
-            try:
-                new_rel = str(new_path.relative_to(self.path))
-            except ValueError:
-                pass
-
-        if old_rel in self.metadata.organize_index:
-            self.metadata.organize_index[new_rel] = self.metadata.organize_index.pop(
-                old_rel
-            )
-
-        if old_rel in self.metadata.favorites:
-            idx = self.metadata.favorites.index(old_rel)
-            self.metadata.favorites[idx] = new_rel
-
-        if old_rel in self.metadata.recent:
-            idx = self.metadata.recent.index(old_rel)
-            self.metadata.recent[idx] = new_rel
+            child.save_to_disk(path / child.name)
 
 
 def load_request_from_yaml(file_path: str) -> RequestModel:

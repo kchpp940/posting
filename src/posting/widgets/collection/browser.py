@@ -21,15 +21,11 @@ from posting.collection import Collection, RequestModel
 from posting.config import SETTINGS
 from posting.files import get_unique_request_filename
 from posting.help_data import HelpData
-from posting.messages import CollectionReorganized
 from posting.save_request import generate_request_filename
-from posting.collection_organizer import move_request
 from posting.widgets.collection.new_request_modal import (
     NewRequestData,
     NewRequestModal,
 )
-from posting.widgets.collection.organize_modal import OrganizeModal, OrganizeResult
-from posting.widgets.collection.rename_modal import RenameModal, RenameResult
 from posting.widgets.confirmation import ConfirmationModal
 from posting.widgets.tree import PostingTree
 
@@ -49,9 +45,6 @@ Shows all `*.posting.yaml` request files resolved from the specified collection 
 - Press `ctrl+n` to create a new request at the current cursor location.
 - Press `d` to duplicate the request under the cursor (showing the request info modal so you can edit title/description/directory).
 - Press `D` (`shift`+`d`) to quickly duplicate the request under the cursor (without showing the request info modal).
-- Press `n` or `f2` to rename/move the request under the cursor.
-- Press `o` to organize the collection by tag, method, host, or original directory structure.
-- Press `r` to refresh the collection tree from disk.
 - `j` and `k` can be used to navigate the tree.
 - `J` and `K` (shift+j and shift+k) jumps between sub-collections.
 - `g` and `G` jumps to the top and bottom of the tree, respectively.
@@ -77,24 +70,6 @@ Sub-collections cannot be deleted from the UI yet.
             "Quick Dupe",
             show=False,
             tooltip="Duplicate the request and automatically assign a unique name.",
-        ),
-        Binding(
-            "n,f2",
-            "rename_request",
-            "Rename",
-            tooltip="Rename or move the request under the cursor.",
-        ),
-        Binding(
-            "o",
-            "organize_collection",
-            "Organize",
-            tooltip="Organize the collection by tag, method, host, or directory structure.",
-        ),
-        Binding(
-            "r",
-            "refresh_collection",
-            "Refresh",
-            tooltip="Refresh the collection tree from disk.",
         ),
         Binding(
             "backspace",
@@ -573,107 +548,6 @@ Sub-collections cannot be deleted from the UI yet.
                 )
             )
 
-    async def action_organize_collection(self) -> None:
-        root_data = self.root.data
-        if not isinstance(root_data, Collection):
-            return
-
-        def _handle_organize_result(result: OrganizeResult | None) -> None:
-            if result and result.success:
-                self.post_message(
-                    CollectionReorganized(
-                        collection_path=result.collection_path,
-                        moved_count=result.moved_count,
-                    )
-                )
-                self.notify(
-                    f"Successfully moved {result.moved_count} request(s).",
-                    title="Collection Organized",
-                    timeout=3,
-                )
-
-        await self.app.push_screen(
-            OrganizeModal(root_data),
-            callback=_handle_organize_result,
-        )
-
-    async def action_rename_request(self) -> None:
-        cursor_node = self.cursor_node
-        if cursor_node is None:
-            return
-
-        cursor_request = cursor_node.data
-        if not isinstance(cursor_request, RequestModel):
-            return
-
-        if not cursor_request.path:
-            self.notify(
-                "Cannot rename an unsaved request.",
-                severity="warning",
-                timeout=3,
-            )
-            return
-
-        root_data = self.root.data
-        if not isinstance(root_data, Collection):
-            return
-
-        collection_root = root_data.path
-
-        def _handle_rename_result(result: RenameResult | None) -> None:
-            if not result:
-                return
-
-            target_dir = (
-                collection_root / result.new_directory
-                if result.new_directory
-                else collection_root
-            )
-            new_path = target_dir / result.new_filename
-
-            move_result = move_request(root_data, cursor_request, new_path)
-            if not move_result.success:
-                self.notify(
-                    f"Failed to rename: {move_result.message}",
-                    severity="error",
-                    timeout=3,
-                )
-                return
-
-            if result.new_name != cursor_request.name:
-                cursor_request.name = result.new_name
-                cursor_request.save_to_disk(new_path)
-
-            if cursor_node is not None:
-                cursor_node.set_label(result.new_name)
-                cursor_node.data = cursor_request
-
-            self.post_message(
-                CollectionReorganized(
-                    collection_path=collection_root,
-                    moved_count=1,
-                )
-            )
-
-            self.notify(
-                f"Request renamed to '{result.new_name}'.",
-                title="Request Renamed",
-                timeout=2,
-            )
-
-        await self.app.push_screen(
-            RenameModal(cursor_request, collection_root),
-            callback=_handle_rename_result,
-        )
-
-    def action_refresh_collection(self) -> None:
-        self.post_message(
-            CollectionReorganized(
-                collection_path=self.root.data.path if self.root.data else Path("."),
-                moved_count=0,
-            )
-        )
-
 
 class RequestPreview(VerticalScroll):
     request: Reactive[RequestModel | None] = reactive(None)
@@ -781,92 +655,6 @@ class CollectionBrowser(Vertical):
             # Update the description preview if it's the one currently being displayed.
             if currently_open is self.collection_tree.cursor_node:
                 self.request_preview.request = request_model
-
-    def refresh_collection_tree(self, preserve_selection: bool = True) -> None:
-        """Refresh the entire collection tree from disk.
-
-        Args:
-            preserve_selection: If True, attempt to preserve the currently selected
-                and open requests after refresh.
-        """
-        if self.collection is None:
-            return
-
-        currently_open_path = None
-        cursor_path = None
-        tree = self.collection_tree
-
-        if preserve_selection:
-            if tree.currently_open and isinstance(tree.currently_open.data, RequestModel):
-                currently_open_path = tree.currently_open.data.path
-            if tree.cursor_node and isinstance(tree.cursor_node.data, RequestModel):
-                cursor_path = tree.cursor_node.data.path
-
-        tree.cached_base_urls.clear()
-
-        new_collection = Collection.from_directory(str(self.collection.path))
-        self.collection = new_collection
-
-        tree.clear()
-        tree.root.data = new_collection
-        tree.root.set_label(new_collection.name)
-
-        path_to_node: dict[Path, TreeNode[CollectionNode]] = {}
-
-        def add_collection_to_tree(
-            parent_node: TreeNode[CollectionNode], collection: Collection
-        ) -> None:
-            for request in collection.requests:
-                node = tree.add_request(request, parent_node)
-                if node and request.path:
-                    path_to_node[request.path] = node
-            for child_collection in collection.children:
-                child_node = parent_node.add(
-                    child_collection.name, data=child_collection
-                )
-                add_collection_to_tree(child_node, child_collection)
-
-        add_collection_to_tree(tree.root, new_collection)
-        tree.root.expand_all()
-
-        if preserve_selection:
-            if currently_open_path and currently_open_path in path_to_node:
-                tree.currently_open = path_to_node[currently_open_path]
-                target_cursor = path_to_node[currently_open_path]
-            elif cursor_path and cursor_path in path_to_node:
-                target_cursor = path_to_node[cursor_path]
-            else:
-                target_cursor = None
-
-            if target_cursor:
-                tree.select_node(target_cursor)
-                tree.scroll_to_node(target_cursor, animate=False)
-            else:
-                tree.cursor_line = 0
-        else:
-            tree.cursor_line = 0
-
-        self.query_one("#empty-collection-label").display = (
-            len(tree.root.children) == 0
-        )
-
-        tree.post_message(
-            tree.RequestCacheUpdated(
-                cached_base_urls=list(tree.cached_base_urls),
-                tree=tree,
-            )
-        )
-
-        self.notify(
-            "Collection tree refreshed from disk.",
-            title="Collection Refreshed",
-            timeout=2,
-        )
-
-    @on(CollectionReorganized)
-    def on_collection_reorganized(self, event: CollectionReorganized) -> None:
-        event.stop()
-        self.refresh_collection_tree(preserve_selection=True)
 
     @property
     def request_preview(self) -> RequestPreview:

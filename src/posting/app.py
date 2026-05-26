@@ -35,7 +35,6 @@ from textual.widgets import Button, Footer, Input, Label, Tab, Tabs
 from textual.widgets.tabbed_content import ContentTab
 from posting.collection import (
     Collection,
-    Cookie,
     Header,
     HttpRequestMethod,
     Options,
@@ -54,6 +53,13 @@ from posting.themes import (
 )
 from posting.types import CertTypes, PostingLayout
 from posting.user_host import get_user_host_string
+from posting.request_build import (
+    apply_template,
+    build_httpx_client_kwargs,
+    build_httpx_request,
+)
+from posting.request_export import to_curl
+from posting.response_build import cookies_from_httpx
 from posting.variables import (
     SubstitutionError,
     get_variables,
@@ -401,26 +407,17 @@ class MainScreen(Screen[None]):
             # Now apply the template
             variables = get_variables()
             try:
-                request_model.apply_template(variables)
+                apply_template(request_model, variables)
             except SubstitutionError as e:
                 log.error(e)
                 raise
 
-            verify_ssl = request_model.options.verify_ssl
-            verify: str | bool = verify_ssl
-            if verify_ssl and cert_config.ca_bundle is not None:
-                # If verification is enabled and a CA bundle is supplied,
-                # use the CA bundle.
-                verify = cert_config.ca_bundle
-
-            timeout = request_model.options.timeout
-            async with httpx.AsyncClient(
-                verify=verify,
+            client_kwargs = build_httpx_client_kwargs(
+                request_model,
+                ca_bundle=cert_config.ca_bundle if request_model.options.verify_ssl else None,
                 cert=cert,
-                proxy=request_model.options.proxy_url or None,
-                timeout=timeout,
-                auth=request_model.auth.to_httpx_auth() if request_model.auth else None,
-            ) as client:
+            )
+            async with httpx.AsyncClient(**client_kwargs) as client:
                 script_context.request = request_model
 
                 # If there's an associated pre-request script, run it.
@@ -826,8 +823,13 @@ class MainScreen(Screen[None]):
         request_model: RequestModel,
         client: httpx.AsyncClient,
     ) -> httpx.Request:
-        """Build an httpx request from the UI."""
-        request = request_model.to_httpx(client)
+        """Build an httpx request from the UI.
+
+        The actual translation from ``RequestModel`` to ``httpx.Request``
+        lives in :func:`posting.request_build.build_httpx_request`; this
+        method only adds the UI-specific tracing extension.
+        """
+        request = build_httpx_request(request_model, client)
         request.extensions = {"trace": self.log_request_trace_event}
 
         return request
@@ -939,7 +941,7 @@ class MainScreen(Screen[None]):
             options=request_options,
             auth=self.request_auth.to_model(),
             cookies=(
-                Cookie.from_httpx(self.cookies)
+                cookies_from_httpx(self.cookies)
                 if request_options.attach_cookies
                 else []
             ),
@@ -1495,7 +1497,7 @@ class Posting(App[None], inherit_bindings=False):
 
         variables = get_variables()
         try:
-            request_model.apply_template(variables)
+            apply_template(request_model, variables)
         except SubstitutionError as e:
             log.error(e)
             self.notify(
@@ -1505,8 +1507,9 @@ class Posting(App[None], inherit_bindings=False):
             )
             pass
 
-        curl_command = request_model.to_curl(
-            extra_args=self.settings.curl_export_extra_args
+        curl_command = to_curl(
+            request_model,
+            extra_args=self.settings.curl_export_extra_args,
         )
 
         if os.getenv("TERM_PROGRAM") == "Apple_Terminal":
