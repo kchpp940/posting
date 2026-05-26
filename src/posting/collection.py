@@ -1,5 +1,4 @@
 from __future__ import annotations
-from datetime import datetime, timezone
 from functools import total_ordering
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
@@ -152,89 +151,6 @@ class Scripts(BaseModel):
     """A relative path to a script that will be run after the response is received."""
 
 
-class ResponseExample(BaseModel):
-    """A saved snapshot of an HTTP response, associated with a request.
-
-    Examples are intended to document expected responses (status, headers,
-    body) alongside the request, so that users can compare the most recent
-    response against a known-good example even after reopening the app.
-    """
-
-    name: str = Field(default="")
-    """A user-supplied label for the example (e.g. "success", "not found")."""
-
-    description: str = Field(default="")
-    """Optional additional notes describing this example."""
-
-    status_code: int = Field(default=0)
-    """The HTTP status code of the captured response.
-
-    Defaults to 0 so that `model_dump(exclude_defaults=True)` still
-    persists the real status code captured from the response.
-    """
-
-    reason_phrase: str = Field(default="")
-    """The HTTP reason phrase of the captured response.
-
-    Defaults to the empty string so that `model_dump(exclude_defaults=True)`
-    still persists the real reason phrase captured from the response.
-    """
-
-    headers: list[Header] = Field(default_factory=list)
-    """The response headers at the moment the example was captured."""
-
-    body: str = Field(default="")
-    """The response body at the moment the example was captured.
-
-    We store the body as a string (the text representation of the response)
-    so that it can be rendered in the UI without needing to decode bytes.
-    """
-
-    created_at: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
-    )
-    """Timestamp indicating when the example was captured.
-
-    Stored as naive UTC so the YAML serialization is human-readable.
-    """
-
-    @classmethod
-    def from_httpx(
-        cls,
-        response: httpx.Response,
-        *,
-        name: str = "",
-        description: str = "",
-    ) -> "ResponseExample":
-        """Build a ResponseExample from an httpx.Response.
-
-        Args:
-            response: The response to snapshot.
-            name: An optional name supplied by the user.
-            description: An optional description supplied by the user.
-
-        Returns:
-            A new ResponseExample populated from the response.
-        """
-        headers = [
-            Header(name=name, value=value)
-            for name, value in response.headers.items()
-        ]
-        return cls(
-            name=name,
-            description=description,
-            status_code=response.status_code,
-            reason_phrase=response.reason_phrase or "",
-            headers=headers,
-            body=response.text,
-        )
-
-    @property
-    def is_success(self) -> bool:
-        """True if the captured response indicates success (2xx)."""
-        return 200 <= self.status_code < 300
-
-
 @total_ordering
 class RequestModel(BaseModel):
     name: str = Field(default="")
@@ -285,16 +201,6 @@ class RequestModel(BaseModel):
 
     options: Options = Field(default_factory=Options)
     """The options for the request."""
-
-    response_examples: list["ResponseExample"] = Field(default_factory=list)
-    """Saved examples of responses for this request.
-
-    Users can snapshot a response (status, headers, body) so that it is
-    persisted alongside the request. These are useful for:
-      * reviewing historical responses after reopening the app
-      * comparing the latest response against a known-good example
-      * documenting expected responses alongside the request
-    """
 
     def apply_template(self, variables: dict[str, Any]) -> None:
         """Apply the template to the request model."""

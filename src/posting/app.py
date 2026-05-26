@@ -1,4 +1,6 @@
 import inspect
+import time
+import uuid
 from contextlib import redirect_stdout, redirect_stderr
 import os
 from pathlib import Path
@@ -40,13 +42,17 @@ from posting.collection import (
     HttpRequestMethod,
     Options,
     RequestModel,
-    ResponseExample,
 )
 
 from posting.commands import PostingProvider
 from posting.config import SETTINGS, Settings
 from posting.jump_overlay import JumpOverlay
 from posting.jumper import Jumper
+from posting.script_records import (
+    ScriptExecutionRecord,
+    ScriptRecordManager,
+    ScriptType,
+)
 from posting.scripts import execute_script, uncache_module, Posting as PostingContext
 from posting.themes import (
     BUILTIN_THEMES,
@@ -85,11 +91,10 @@ from posting.widgets.request.url_bar import CurlMessage, UrlInput, UrlBar
 from posting.urls import extract_path_param_names
 from urllib.parse import urlparse, urlunparse
 from posting.widgets.response.response_area import ResponseArea
-from posting.widgets.response.response_examples import ResponseExamples
 from posting.widgets.response.response_trace import Event, ResponseTrace
-from posting.widgets.response.save_example_modal import SaveExampleData, SaveExampleModal
 from posting.widgets.response.script_output import ScriptOutput
-from posting.widgets.rich_log import RichLogIO
+from posting.widgets.response.script_records_panel import ScriptRecordsPanel
+from posting.widgets.rich_log import RichLogIO, CapturingStringIO
 from posting.xresources import load_xresources_themes
 
 
@@ -210,6 +215,7 @@ class MainScreen(Screen[None]):
         self.settings = SETTINGS.get()
         self.jumper: Jumper | None = None
         self.posting = cast("Posting", self.app)
+        self.script_record_manager: ScriptRecordManager = ScriptRecordManager()
 
     def on_mount(self) -> None:
         self.current_layout = self._initial_layout
@@ -250,6 +256,7 @@ class MainScreen(Screen[None]):
                 "--content-tab-response-headers-pane": "s",
                 "--content-tab-response-cookies-pane": "d",
                 "--content-tab-response-scripts-pane": "f",
+                "--content-tab-script-history-pane": "h",
                 "--content-tab-response-trace-pane": "g",
             },
             screen=self,
@@ -275,17 +282,22 @@ class MainScreen(Screen[None]):
         self,
         path_to_script: str,
         default_function_name: str,
+        script_type: ScriptType,
         write_logs_to_ui: bool = True,
         *args: Any,
-    ) -> None:
+    ) -> ScriptExecutionRecord:
         """
         Get and run a function from a script.
 
         Args:
             path_to_script: Path to the script, relative to the collection path.
             default_function_name: Default function name to use if not specified in the path.
+            script_type: The type of script being executed (setup, pre-request, post-response).
             write_logs_to_ui: Whether to write logs to the UI.
             *args: Arguments to pass to the script function.
+
+        Returns:
+            A ScriptExecutionRecord containing the execution results.
         """
         path_name_parts = path_to_script.split(":")
         if len(path_name_parts) == 2:
@@ -294,6 +306,12 @@ class MainScreen(Screen[None]):
         else:
             script_path = Path(path_to_script)
             function_name = default_function_name
+
+        record = ScriptExecutionRecord(
+            script_type=script_type,
+            script_path=str(script_path),
+            function_name=function_name,
+        )
 
         try:
             script_function = execute_script(
@@ -306,9 +324,14 @@ class MainScreen(Screen[None]):
                 title=f"Error loading script {function_name}",
                 message=f"The script at {script_path} could not be loaded: {e}",
             )
+            record.exception = str(e)
+            record.success = False
             raise
 
         if script_function is not None:
+            start_time = time.perf_counter()
+            stdout_log: RichLogIO | CapturingStringIO | None = None
+            stderr_log: RichLogIO | CapturingStringIO | None = None
             try:
                 script_output = self.response_script_output
                 script_output.log_function_call_start(
@@ -321,8 +344,8 @@ class MainScreen(Screen[None]):
                     stdout_log = RichLogIO(rich_log, "stdout")
                     stderr_log = RichLogIO(rich_log, "stderr")
                 else:
-                    stdout_log = sys.stdout
-                    stderr_log = sys.stderr
+                    stdout_log = CapturingStringIO("stdout")
+                    stderr_log = CapturingStringIO("stderr")
                 with redirect_stdout(stdout_log), redirect_stderr(stderr_log):
                     # Ensure we pass in the number of parameters the user has
                     # implicitly requested in their script.
@@ -337,6 +360,10 @@ class MainScreen(Screen[None]):
                 stdout_log.flush()
                 stderr_log.flush()
 
+                record.stdout = stdout_log.get_captured()
+                record.stderr = stderr_log.get_captured()
+                record.success = True
+
             except Exception as e:
                 log.error(f"Error running {function_name} script: {e}")
                 self.notify(
@@ -344,7 +371,16 @@ class MainScreen(Screen[None]):
                     title=f"Error running {function_name} script",
                     message=f"{e}",
                 )
+                if stdout_log is not None and hasattr(stdout_log, "get_captured"):
+                    record.stdout = stdout_log.get_captured()
+                if stderr_log is not None and hasattr(stderr_log, "get_captured"):
+                    record.stderr = stderr_log.get_captured()
+                record.exception = str(e)
+                record.success = False
                 raise
+            finally:
+                end_time = time.perf_counter()
+                record.duration_ms = (end_time - start_time) * 1000
         else:
             log.warning(f"{function_name.capitalize()} script not found: {script_path}")
             self.notify(
@@ -352,7 +388,11 @@ class MainScreen(Screen[None]):
                 title=f"{function_name.capitalize()} script not found",
                 message=f"The {function_name} script at {script_path} could not be found.",
             )
+            record.exception = f"Script function {function_name} not found"
+            record.success = False
             raise
+
+        return record
 
     async def send_request(self) -> None:
         try:
@@ -386,14 +426,24 @@ class MainScreen(Screen[None]):
         try:
             # Run setup scripts first
             request_model = self.build_request_model(request_options)
+
+            request_key = self.script_record_manager.get_key(request_model)
+            request_name = request_model.name or "Unnamed Request"
+            execution_id = uuid.uuid4().hex
+            request_execution_record = self.script_record_manager.add_request_execution(
+                request_key, request_name, execution_id
+            )
+
             if setup_script := request_model.scripts.setup:
                 try:
-                    self.get_and_run_script(
+                    record = self.get_and_run_script(
                         setup_script,
+                        "setup",
                         "setup",
                         True,
                         script_context,
                     )
+                    request_execution_record.set_record("setup", record)
                 except Exception:
                     self.response_script_output.set_setup_status("error")
                 else:
@@ -429,14 +479,16 @@ class MainScreen(Screen[None]):
                 # If there's an associated pre-request script, run it.
                 if on_request := request_model.scripts.on_request:
                     try:
-                        self.get_and_run_script(
+                        record = self.get_and_run_script(
                             on_request,
                             "on_request",
+                            "pre-request",
                             True,
                             # The args below are passed to the script function.
                             request_model,
                             script_context,
                         )
+                        request_execution_record.set_record("pre-request", record)
                     except Exception:
                         self.response_script_output.set_request_status("error")
                         # TODO - load the error into the response area, or log it.
@@ -463,14 +515,16 @@ class MainScreen(Screen[None]):
                 script_context.response = response
                 if on_response := request_model.scripts.on_response:
                     try:
-                        self.get_and_run_script(
+                        record = self.get_and_run_script(
                             on_response,
                             "on_response",
+                            "post-response",
                             True,
                             # The args below are passed to the script function.
                             response,
                             script_context,
                         )
+                        request_execution_record.set_record("post-response", record)
                     except Exception:
                         self.response_script_output.set_response_status("error")
                         # TODO - load the error into the response area, or log it.
@@ -478,6 +532,19 @@ class MainScreen(Screen[None]):
                         self.response_script_output.set_response_status("success")
                 else:
                     self.response_script_output.set_response_status("no-script")
+
+            # Refresh the records panel after all scripts have run
+            try:
+                records_panel = self.script_records_panel
+                current_key = self.script_record_manager.get_current_request_key()
+                if current_key is not None and records_panel.current_request_key != current_key:
+                    records_panel.current_request_key = current_key
+                if records_panel.manager is None:
+                    records_panel.manager = self.script_record_manager
+                records_panel.refresh_records()
+                records_panel.highlight_latest()
+            except NoMatches:
+                pass
 
         except httpx.ConnectTimeout as connect_timeout:
             log.error("Connect timeout", connect_timeout)
@@ -544,254 +611,21 @@ class MainScreen(Screen[None]):
         self.cookies.update(event.response.cookies)
         self.response_trace.trace_complete()
 
-    # --- Response examples --------------------------------------------------
-
-    def _current_open_request(self) -> RequestModel | None:
-        """Return the request model currently open in the collection tree.
-
-        Returns None if no request is open (e.g. before the user has selected
-        a request from the collection browser).
-        """
-        open_node = self.collection_tree.currently_open
-        if open_node is None:
-            return None
-        open_request = open_node.data
-        if isinstance(open_request, RequestModel):
-            return open_request
-        return None
-
-    def action_save_response_as_example(self) -> None:
-        """Save the currently displayed response as an example attached to
-        the open request.
-
-        Only successful (2xx) responses may be saved as examples. Failed
-        responses (non-2xx) are never written to the examples list; they
-        can only be viewed in the response area immediately after the
-        request completes, and will not overwrite existing examples.
-
-        When the user confirms, a modal is shown to enter a name. If an
-        example with the same name already exists, the user is prompted to
-        either overwrite the existing example or save with a new name.
-        After saving, both the Examples list and the request file on disk
-        are updated.
-        """
-        response = self.response_area._latest_response
-        if response is None:
-            self.notify(
-                title="No response to save",
-                message="Send a request first, then save its response as an example.",
-                severity="warning",
-                timeout=5,
-            )
-            return
-
-        if not (200 <= response.status_code < 300):
-            self.notify(
-                title="Cannot save failed response",
-                message=(
-                    "Only successful responses (2xx) can be saved as examples. "
-                    "Failed responses are not written to the examples list and "
-                    "will never overwrite existing saved examples."
-                ),
-                severity="warning",
-                timeout=5,
-            )
-            return
-
-        request_model = self._current_open_request()
-        if request_model is None:
-            self.notify(
-                title="No request open",
-                message=(
-                    "Open a request from the collection browser first. "
-                    "Examples are attached to a saved request."
-                ),
-                severity="warning",
-                timeout=5,
-            )
-            return
-
-        examples = list(request_model.response_examples or [])
-
-        # Generate a default name based on the response status
-        default_name = f"response-{response.status_code}"
-        has_existing_with_same_name = any(
-            ex.name == default_name for ex in examples
-        )
-
-        def handle_save(data: SaveExampleData | None) -> None:
-            if data is None:
-                return
-
-            existing_examples = list(request_model.response_examples or [])
-            current_viewed = self.response_area.viewed_example
-
-            if data.overwrite:
-                # Remember if we're overwriting the currently-viewed example
-                viewing_this_one = False
-                if current_viewed is not None and current_viewed.name == data.name:
-                    viewing_this_one = True
-
-                # Remove existing example(s) with the same name
-                existing_examples = [
-                    ex for ex in existing_examples if ex.name != data.name
-                ]
-            else:
-                # Check for duplicate names when not overwriting
-                if any(ex.name == data.name for ex in existing_examples):
-                    self.notify(
-                        title="Example name exists",
-                        message=(
-                            f"An example named '{data.name}' already exists. "
-                            "Choose 'Overwrite' to replace it, or enter a different name."
-                        ),
-                        severity="warning",
-                        timeout=5,
-                    )
-                    return
-
-            example = ResponseExample.from_httpx(
-                response,
-                name=data.name,
-                description=f"Saved from the response area at {response.status_code}.",
-            )
-            existing_examples.append(example)
-            request_model.response_examples = existing_examples
-
-            # Persist the updated request so the example survives app restarts.
-            if request_model.path is not None:
-                try:
-                    request_model.save_to_disk(request_model.path)
-                except Exception as exc:
-                    self.notify(
-                        title="Could not save example to disk",
-                        message=str(exc),
-                        severity="error",
-                        timeout=5,
-                    )
-                    return
-
-            self.collection_browser.update_currently_open_node(request_model)
-
-            # Update the examples list — watch_response_examples handles
-            # preserving the current view if possible.
-            self.response_area.response_examples = list(existing_examples)
-
-            # If we overwrote the example that was being viewed, switch to
-            # the new version. Otherwise, leave the view exactly as it was.
-            if data.overwrite and current_viewed is not None:
-                if current_viewed.name == data.name:
-                    self.response_area.viewed_example = example
-
-            action = "overwritten" if data.overwrite else "saved"
-            self.notify(
-                title=f"Response example {action}",
-                message=(
-                    f"{action.capitalize()} '{data.name}' ({response.status_code}) "
-                    f"to '{request_model.name}.posting.yaml'."
-                ),
-                timeout=5,
-            )
-
-        self.app.push_screen(
-            SaveExampleModal(
-                initial_name=default_name,
-                has_existing_with_same_name=has_existing_with_same_name,
-                is_failed_response=False,
-            ),
-            handle_save,
-        )
-
-    def action_show_latest_response(self) -> None:
-        """Return the response area to displaying the latest live response."""
-        self.response_area.viewed_example = None
-
-    def action_show_saved_example(self) -> None:
-        """Switch the response area to display the first saved example."""
-        examples = self.response_area.response_examples
-        if not examples:
-            self.notify(
-                title="No saved examples",
-                message="This request has no saved response examples.",
-                severity="warning",
-                timeout=3,
-            )
-            return
-        self.response_area.viewed_example = examples[0]
-
-    def action_delete_response_example(self) -> None:
-        """Delete the example currently selected in the Examples tab.
-
-        If the deleted example was the one being viewed, the view
-        automatically falls back to the latest response.
-        """
-        examples_widget = self.response_area.examples_widget
-        example = examples_widget.selected_example()
-        if example is None:
-            self.notify(
-                title="No example selected",
-                message="Select an example in the Examples tab first.",
-                severity="warning",
-                timeout=3,
-            )
-            return
-
-        request_model = self._current_open_request()
-        if request_model is None:
-            return
-
-        # Helper to identify the same example (same triple)
-        def is_same(ex: ResponseExample) -> bool:
-            return (
-                ex.name == example.name
-                and ex.created_at == example.created_at
-                and ex.status_code == example.status_code
-            )
-
-        remaining = [
-            ex for ex in (request_model.response_examples or [])
-            if not is_same(ex)
-        ]
-        request_model.response_examples = remaining
-
-        if request_model.path is not None:
-            try:
-                request_model.save_to_disk(request_model.path)
-            except Exception as exc:
-                self.notify(
-                    title="Could not save request",
-                    message=str(exc),
-                    severity="error",
-                    timeout=5,
-                )
-                return
-
-        self.collection_browser.update_currently_open_node(request_model)
-
-        # Update the examples list. watch_response_examples will detect if
-        # the deleted example was being viewed and automatically fall back
-        # to the latest response.
-        self.response_area.response_examples = list(remaining)
-
-        self.notify(
-            title="Example deleted",
-            message=(
-                f"Removed example '{example.name or '(unnamed)'}' from "
-                f"'{request_model.name}.posting.yaml'."
-            ),
-            timeout=4,
-        )
-
-    @on(ResponseExamples.DeleteExampleRequested)
-    def _on_delete_example_requested(
-        self, _event: ResponseExamples.DeleteExampleRequested
-    ) -> None:
-        self.action_delete_response_example()
-
     @on(CollectionTree.RequestSelected)
     def on_request_selected(self, event: CollectionTree.RequestSelected) -> None:
         """Load a request model into the UI when a request is selected."""
         self.load_request_model(event.request)
+
+        request = event.request
+        request_key = self.script_record_manager.set_current_request_by_model(request)
+
+        try:
+            records_panel = self.script_records_panel
+            records_panel.manager = self.script_record_manager
+            records_panel.current_request_key = request_key
+        except NoMatches:
+            pass
+
         if focus_on_request_open := self.settings.focus.on_request_open:
             targets = {
                 "headers": self.headers_table,
@@ -975,16 +809,6 @@ class MainScreen(Screen[None]):
             "currently open node should contain a request model"
         )
 
-        # Preserve any saved response examples when re-saving the request.
-        # `build_request_model` only pulls data from the UI, which has no
-        # representation of the response examples, so we need to copy them
-        # over from the previously open request model.
-        open_node = self.collection_tree.currently_open
-        if open_node is not None and isinstance(open_node.data, RequestModel):
-            existing_examples = open_node.data.response_examples
-            if existing_examples:
-                request_model.response_examples = list(existing_examples)
-
         # At this point, either we're reusing the pre-existing home for the request
         # on disk, or the new location on disk which was assigned during the "new request flow"
         save_path = request_model.path
@@ -994,8 +818,21 @@ class MainScreen(Screen[None]):
             except ValueError:
                 path_to_display = save_path.name
 
+            self.script_record_manager.migrate_unsaved_to_saved(
+                request_model, save_path
+            )
+
             request_model.save_to_disk(save_path)
             self.collection_browser.update_currently_open_node(request_model)
+
+            try:
+                records_panel = self.script_records_panel
+                current_key = self.script_record_manager.get_current_request_key()
+                records_panel.current_request_key = current_key
+                records_panel.refresh_records()
+            except NoMatches:
+                pass
+
             self.notify(
                 title="Request saved",
                 message=path_to_display,
@@ -1184,7 +1021,7 @@ class MainScreen(Screen[None]):
                         value=request_body.content_type,
                     )
                 )
-        return RequestModel(
+        request_model_kwargs = dict(
             name=self.request_metadata.request_name,
             path=open_request.path if open_request else None,
             description=self.request_metadata.description,
@@ -1203,6 +1040,7 @@ class MainScreen(Screen[None]):
             scripts=self.request_scripts.to_model(),
             **request_editor_args,
         )
+        return RequestModel(**request_model_kwargs)
 
     def on_curl_message(self, event: CurlMessage):
         try:
@@ -1217,6 +1055,16 @@ class MainScreen(Screen[None]):
             )
         else:
             self.load_request_model(request_model, overwrite_metadata=False)
+
+            request_key = self.script_record_manager.set_current_request_by_model(request_model)
+
+            try:
+                records_panel = self.script_records_panel
+                records_panel.manager = self.script_record_manager
+                records_panel.current_request_key = request_key
+            except NoMatches:
+                pass
+
             self.notify(
                 title="Curl request imported",
                 message=f"Successfully imported request to {curl_import.url}",
@@ -1233,6 +1081,15 @@ class MainScreen(Screen[None]):
                 if node.data == request:
                     self.collection_tree.select_node(node)
                     break
+
+            request_key = self.script_record_manager.set_current_request_by_model(request)
+
+            try:
+                records_panel = self.script_records_panel
+                records_panel.manager = self.script_record_manager
+                records_panel.current_request_key = request_key
+            except NoMatches:
+                pass
 
         collection_path = self.collection.path
         self.app.search_commands(
@@ -1314,14 +1171,6 @@ class MainScreen(Screen[None]):
         self.request_options.load_options(request_model.options)
         self.request_auth.load_auth(request_model.auth)
         self.request_scripts.load_scripts(request_model.scripts)
-
-        # Populate the response examples list in the response area so that
-        # users can switch between the latest response and saved examples.
-        self.response_area.response_examples = list(
-            request_model.response_examples or []
-        )
-        # Reset viewed example when switching requests.
-        self.response_area.viewed_example = None
 
     def action_toggle_jump_mode(self) -> None:
         self._jumping = not self._jumping
@@ -1465,6 +1314,10 @@ class MainScreen(Screen[None]):
     @property
     def response_script_output(self) -> ScriptOutput:
         return self.query_one(ScriptOutput)
+
+    @property
+    def script_records_panel(self) -> ScriptRecordsPanel:
+        return self.query_one(ScriptRecordsPanel)
 
 
 class Posting(App[None], inherit_bindings=False):
