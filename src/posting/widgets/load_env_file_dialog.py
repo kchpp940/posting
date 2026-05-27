@@ -42,7 +42,14 @@ def load_env_file(
     *,
     working_directory: Path | None = None,
 ) -> bool:
-    """Validate and load an environment file into the app session."""
+    """Validate and load an environment file into the app session.
+    
+    Uses the centralized VariableStore which handles:
+    - Loading env files
+    - Merging with host environment (if enabled)
+    - Overlaying session variables
+    - Notifying subscribers and invalidating caches
+    """
     resolved_path = resolve_env_file_path(
         env_file_path,
         working_directory=working_directory or Path.cwd(),
@@ -60,10 +67,8 @@ def load_env_file(
     load_variables(
         app.environment_files,
         app.settings.use_host_environment,
-        avoid_cache=True,
     )
     update_variables(app.session_env)
-    app.env_changed_signal.publish(None)
     app.notify(f"Loaded environment from: {resolved_path}")
     return True
 

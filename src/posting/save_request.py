@@ -1,13 +1,17 @@
-from posting.path_service import (
-    FILE_SUFFIX,
-    generate_request_filename as _generate_request_filename,
-    slugify as _slugify,
-)
+from __future__ import annotations
+import re
+
+
+FILE_SUFFIX = ".posting.yaml"
 
 
 def slugify(text: str) -> str:
-    return _slugify(text)
+    """Slugify a string."""
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9]+", "-", text)
+    return text.strip("-")
 
 
 def generate_request_filename(request_title: str) -> str:
-    return _generate_request_filename(request_title)
+    """Generate a filename for a request, NOT including the file suffix."""
+    return slugify(request_title)

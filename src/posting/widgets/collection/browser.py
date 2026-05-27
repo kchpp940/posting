@@ -18,14 +18,10 @@ from textual.widgets import Static, Tree
 from textual.widgets.tree import TreeNode
 
 from posting.collection import Collection, RequestModel
-from posting.collection_service import create_new_request, duplicate_request
 from posting.config import SETTINGS
+from posting.files import get_unique_request_filename
 from posting.help_data import HelpData
-from posting.path_service import (
-    PathAllocation,
-    generate_request_filename,
-    get_unique_request_filename,
-)
+from posting.save_request import generate_request_filename
 from posting.widgets.collection.new_request_modal import (
     NewRequestData,
     NewRequestModal,
@@ -289,9 +285,12 @@ Sub-collections cannot be deleted from the UI yet.
         def _handle_new_request_data(new_request_data: NewRequestData | None) -> None:
             """Get the new request data from the modal, and update the UI with it."""
             if new_request_data is None:
+                # Happens when the user presses `escape` while in the modal.
                 self.screen.set_focus(focused_before)
                 return
 
+            # The user confirms the details in the modal, so use these details
+            # to create a new RequestModel and add it to the tree.
             request_name = new_request_data.title
             request_description = new_request_data.description
             request_directory = new_request_data.directory
@@ -299,17 +298,29 @@ Sub-collections cannot be deleted from the UI yet.
             if request_directory.strip() == "":
                 request_directory = "."
 
-            parent_dir = root_path / request_directory
             file_name = new_request_data.file_name
+            final_path = root_path / request_directory / f"{file_name}"
 
-            new_request, allocation = create_new_request(
-                name=request_name,
-                parent_directory=parent_dir,
-                description=request_description,
-                preferred_file_name=file_name,
-                template=templated_from,
-            )
+            if templated_from is not None:
+                # Ensure that any data which was filled by the user in the UI is included in the
+                # node data, alongside the typed title and filename from the modal.
+                new_request = templated_from.model_copy(
+                    update={
+                        "name": request_name,
+                        "description": request_description,
+                        "path": final_path,
+                    }
+                )
+            else:
+                # We're creating an entirely new request from the sidebar
+                new_request = RequestModel(
+                    name=request_name,
+                    path=final_path,
+                    description=request_description,
+                )
 
+            # Traverse the path, creating any intermediate collections
+            # which are not already in the tree.
             path_parts = request_directory.strip(os.path.sep).split(os.path.sep)
             pointer = self.root
             subpath = self.root.data.path
@@ -327,6 +338,8 @@ Sub-collections cannot be deleted from the UI yet.
                         break
 
                 if not found:
+                    # Collection couldn't be found at this level of the tree.
+                    # Create it and move down.
                     new_collection = Collection(name=part, path=Path(subpath))
                     pointer = pointer.add(part, data=new_collection)
                     pointer.expand()
@@ -339,9 +352,16 @@ Sub-collections cannot be deleted from the UI yet.
                 else []
             )
 
+            # Find where to insert the new request amongst its new siblings.
             if sibling_requests:
-                index = bisect.bisect_right(sibling_requests, new_request)
-                before = None if index == len(sibling_requests) else index
+                index = bisect.bisect_right(
+                    sibling_requests,
+                    new_request,
+                )
+                if index == len(sibling_requests):
+                    before = None
+                else:
+                    before = index
             else:
                 before = None
 
@@ -351,13 +371,24 @@ Sub-collections cannot be deleted from the UI yet.
                 sibling_requests.append(new_request)
 
             parent_collection.requests = sibling_requests
+            # If the cursor and the newly added node have the same parent, then the cursor node
+            # and the newly added node are siblings, so we should insert the newly added node
+            # in an appropriate position relative to the cursor node.
+            # Find where to insert the new request.
 
+            # Attach to the relevant node. Note that the cursor node is not relevant here.
+            # The only thing that matters is the directory path specified by the user.
             new_node = self.add_request(
                 new_request,
                 new_request_parent,
                 before=before,
             )
             self.currently_open = new_node
+
+            # Persist the request on disk.
+            save_path = new_request.path
+            assert save_path is not None, "new request must have a path"
+            new_request.save_to_disk(save_path)
 
             def post_new_request() -> None:
                 self.screen.set_focus(focused_before)
@@ -423,7 +454,7 @@ Sub-collections cannot be deleted from the UI yet.
         if cursor_node is None:
             return
 
-        cursor_request = cursor_request.data
+        cursor_request = cursor_node.data
         if not isinstance(cursor_request, RequestModel):
             return
 
@@ -431,13 +462,21 @@ Sub-collections cannot be deleted from the UI yet.
         if not original_path:
             return
 
-        new_request, allocation = duplicate_request(
-            source_request=cursor_request,
-            parent_directory=original_path.parent,
-        )
+        new_name = cursor_request.name
+        new_filename = generate_request_filename(new_name) + ".posting.yaml"
+        new_filename = get_unique_request_filename(new_filename, original_path.parent)
 
+        new_path = (
+            (original_path.parent / new_filename)
+            if original_path
+            else Path(new_filename)
+        )
+        cursor_request_copy = cursor_request.model_copy(
+            update={"name": new_name, "path": new_path}
+        )
+        cursor_request_copy.save_to_disk(new_path)
         self.add_request(
-            request=new_request,
+            request=cursor_request_copy,
             parent_node=cursor_node.parent if cursor_node.parent else self.root,
             after=cursor_node,
         )

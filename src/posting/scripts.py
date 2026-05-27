@@ -10,7 +10,7 @@ from httpx import Response
 from textual.notifications import SeverityLevel
 
 from posting.collection import RequestModel
-from posting.variables import get_variables, update_variables
+from posting.variables import VARIABLE_CONTROLLER, update_variables
 
 if TYPE_CHECKING:
     from posting.app import Posting as PostingApp
@@ -40,7 +40,7 @@ class Posting:
         This includes variables loaded from the environment and
         any variables that have been set in scripts for this session.
         """
-        return get_variables()
+        return VARIABLE_CONTROLLER.snapshot().as_dict()
 
     def get_variable(self, name: str, default: object | None = None) -> object | None:
         """Get a session variable. This doesn't include variables set via environment files

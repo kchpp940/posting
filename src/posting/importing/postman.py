@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import re
 from urllib.parse import urlparse, urlunparse
 
 from pydantic import BaseModel, Field
@@ -18,7 +19,6 @@ from posting.collection import (
     RequestModel,
     HttpRequestMethod,
 )
-from posting.path_service import assign_path_to_request, sanitize_filename
 
 
 class Variable(BaseModel):
@@ -180,8 +180,7 @@ def process_item(
 ) -> None:
     if item.item is not None:
         # This is a folder - create a subcollection
-        sanitized_name = sanitize_filename(item.name)
-        child_path = base_path / sanitized_name
+        child_path = base_path / item.name
         child_collection = Collection(path=child_path, name=item.name)
         parent_collection.children.append(child_collection)
 
@@ -191,8 +190,13 @@ def process_item(
 
     if item.request is not None:
         # This is a request - add it to the current collection
+        file_name = "".join(
+            word.capitalize()
+            for word in re.sub(r"[^A-Za-z0-9\.]+", " ", item.name).split()
+        )
         request = format_request(item.name, item.request)
-        assign_path_to_request(request, parent_collection.path)
+        request_path = parent_collection.path / f"{file_name}.posting.yaml"
+        request.path = request_path
         parent_collection.requests.append(request)
 
 

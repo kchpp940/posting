@@ -2,7 +2,6 @@ from __future__ import annotations
 from functools import total_ordering
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from pathlib import Path
-from string import Template
 from typing import Any, Literal, get_args
 import httpx
 from pydantic import BaseModel, Field, HttpUrl
@@ -11,10 +10,8 @@ import os
 from textual import log
 from posting.auth import HttpxBearerTokenAuth
 from posting.tuple_to_multidict import tuples_to_dict
-from posting.variables import SubstitutionError
 from posting.version import VERSION
 from posting.yaml import dump, load, Loader
-from posting.urls import ensure_protocol, substitute_path_params
 
 HttpRequestMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 VALID_HTTP_METHODS = get_args(HttpRequestMethod)
@@ -201,70 +198,6 @@ class RequestModel(BaseModel):
 
     options: Options = Field(default_factory=Options)
     """The options for the request."""
-
-    def apply_template(self, variables: dict[str, Any]) -> None:
-        """Apply the template to the request model."""
-        try:
-            # Resolve variables in path parameter values
-            if self.path_params:
-                for param in self.path_params:
-                    template = Template(param.value)
-                    param.value = template.substitute(variables)
-
-            # Resolve variables in URL and other fields
-            template = Template(self.url)
-            self.url = template.substitute(variables)
-
-            template = Template(self.description)
-            self.description = template.substitute(variables)
-            template = Template(self.options.proxy_url)
-            self.options.proxy_url = template.substitute(variables)
-
-            if self.body:
-                if self.body.content:
-                    template = Template(self.body.content)
-                    self.body.content = template.substitute(variables)
-                if self.body.form_data:
-                    for item in self.body.form_data:
-                        template = Template(item.name)
-                        item.name = template.substitute(variables)
-                        template = Template(item.value)
-                        item.value = template.substitute(variables)
-
-            for header in self.headers:
-                template = Template(header.name)
-                header.name = template.substitute(variables)
-                template = Template(header.value)
-                header.value = template.substitute(variables)
-            for param in self.params:
-                template = Template(param.name)
-                param.name = template.substitute(variables)
-                template = Template(param.value)
-                param.value = template.substitute(variables)
-
-            if self.auth is not None:
-                if self.auth.basic is not None:
-                    template = Template(self.auth.basic.username)
-                    self.auth.basic.username = template.substitute(variables)
-                    template = Template(self.auth.basic.password)
-                    self.auth.basic.password = template.substitute(variables)
-                if self.auth.digest is not None:
-                    template = Template(self.auth.digest.username)
-                    self.auth.digest.username = template.substitute(variables)
-                    template = Template(self.auth.digest.password)
-                    self.auth.digest.password = template.substitute(variables)
-                if self.auth.bearer_token is not None:
-                    template = Template(self.auth.bearer_token.token)
-                    self.auth.bearer_token.token = template.substitute(variables)
-            # After resolving variables, substitute path parameters into the URL and ensure protocol
-            if self.path_params:
-                substitutions = {p.name: p.value for p in self.path_params}
-                self.url = substitute_path_params(self.url, substitutions)
-
-            self.url = ensure_protocol(self.url)
-
-        except (KeyError, ValueError) as e:
-            raise SubstitutionError(f"Variable not defined: {e}")
 
     def to_httpx(self, client: httpx.AsyncClient) -> httpx.Request:
         """Convert the request model to an httpx request."""
@@ -545,10 +478,7 @@ class Collection(BaseModel):
             readme_path.write_text(self.readme)
             rich.print(f"Saved collection README to {str(readme_path)!r}.")
         for request in self.requests:
-            if request.path is None:
-                from posting.path_service import assign_path_to_request
-                assign_path_to_request(request, path)
-            request.save_to_disk(request.path)
+            request.save_to_disk(path / f"{request.name}.posting.yaml")
         for child in self.children:
             child.save_to_disk(path / child.name)
 

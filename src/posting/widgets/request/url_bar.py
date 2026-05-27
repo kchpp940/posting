@@ -20,9 +20,10 @@ from posting.help_data import HelpData
 from posting.highlighters import VariablesAndUrlHighlighter
 from posting.themes import UrlStyles, VariableStyles
 from posting.variables import (
+    VARIABLE_CONTROLLER,
+    VariableSnapshot,
     extract_variable_name,
     get_variable_at_cursor,
-    get_variables,
 )
 from posting.widgets.input import PostingInput
 from posting.widgets.request.method_selection import MethodSelector
@@ -178,7 +179,8 @@ class UrlBar(Vertical):
         self.cached_base_urls: list[str] = []
         self._trace_events: set[Event] = set()
 
-    def on_env_changed(self, _: None) -> None:
+    def on_env_changed(self, snapshot: VariableSnapshot) -> None:
+        """Called when variables change via VARIABLE_CONTROLLER subscription."""
         self._display_variable_at_cursor()
         self.url_input.refresh()
 
@@ -230,7 +232,10 @@ class UrlBar(Vertical):
 
         self.on_theme_change(self.app.current_theme)
         self.app.theme_changed_signal.subscribe(self, self.on_theme_change)
-        self.app.env_changed_signal.subscribe(self, self.on_env_changed)
+        VARIABLE_CONTROLLER.subscribe(self.on_env_changed)
+    
+    def on_unmount(self) -> None:
+        VARIABLE_CONTROLLER.unsubscribe(self.on_env_changed)
 
     @on(Input.Changed)
     def on_change(self, event: Input.Changed) -> None:
@@ -256,7 +261,7 @@ class UrlBar(Vertical):
         cursor_position = url_input.cursor_position
         value = url_input.value
         variable_at_cursor = get_variable_at_cursor(cursor_position, value)
-        variables = get_variables()
+        snapshot = VARIABLE_CONTROLLER.snapshot()
         try:
             variable_bar = self.variable_value_bar
         except NoMatches:
@@ -269,7 +274,7 @@ class UrlBar(Vertical):
             return
 
         variable_name = extract_variable_name(variable_at_cursor)
-        variable_value = variables.get(variable_name)
+        variable_value = snapshot.get(variable_name)
         if variable_value:
             if SETTINGS.get().url_bar.hide_secrets_in_value_preview:
                 if any(
@@ -288,7 +293,10 @@ class UrlBar(Vertical):
         return [DropdownItem(main=base_url) for base_url in self.cached_base_urls]
 
     def _get_variable_candidates(self, target_state: TargetState) -> list[DropdownItem]:
-        return [DropdownItem(main=f"${variable}") for variable in get_variables()]
+        return [
+            DropdownItem(main=name) 
+            for name in VARIABLE_CONTROLLER.get_variable_candidates()
+        ]
 
     def on_theme_change(self, theme: Theme) -> None:
         markers = self._build_markers()
