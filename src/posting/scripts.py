@@ -10,7 +10,6 @@ from httpx import Response
 from textual.notifications import SeverityLevel
 
 from posting.collection import RequestModel
-from posting.locations import get_runtime_path_service
 from posting.variables import get_variables, update_variables
 
 if TYPE_CHECKING:
@@ -172,23 +171,6 @@ def _import_script_as_module(
 
     import importlib.util
 
-    runtime_service = get_runtime_path_service()
-    cache_path = runtime_service.get_script_cache_path(module_name)
-
-    # Check if we have a cached version that's newer than the source
-    if cache_path.exists() and script_path.exists():
-        cache_mtime = cache_path.stat().st_mtime
-        source_mtime = script_path.stat().st_mtime
-        if cache_mtime >= source_mtime:
-            spec = importlib.util.spec_from_file_location(module_name, cache_path)
-            if spec is not None:
-                module = importlib.util.module_from_spec(spec)
-                if spec.loader is not None:
-                    spec.loader.exec_module(module)
-                    with _CACHE_LOCK:
-                        _MODULE_CACHE[module_key] = module
-                    return module
-
     spec = importlib.util.spec_from_file_location(module_name, script_path)
     if spec is None:
         raise ImportError(
@@ -200,15 +182,6 @@ def _import_script_as_module(
         raise ImportError(f"Could not load module {module_name} from {script_path}")
 
     spec.loader.exec_module(module)
-    
-    # Cache the compiled script
-    try:
-        if script_path.exists():
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(script_path.read_text(encoding="utf-8"), encoding="utf-8")
-    except Exception:
-        pass
-
     with _CACHE_LOCK:
         _MODULE_CACHE[module_key] = module
 

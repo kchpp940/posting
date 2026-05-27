@@ -53,6 +53,8 @@ posting = "posting.__main__:cli"
 dev = [
     "textual-dev>=1.5.1",
     "pyinstrument>=5.0.1",
+    "ruff>=0.5.0",
+    "tomli-w>=1.0.0",
     {include-group = "test"},
     {include-group = "docs"},
 ]

@@ -1,0 +1,3 @@
+[strict]
+ruff_errors = 113
+type_errors = 415

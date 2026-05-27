@@ -25,6 +25,9 @@ jobs:
       - run: uv python install  # Will read from .python-version
       - name: Install Dependencies
         run: uv sync --all-extras --dev
+      - name: Run Development Checks
+        run: |
+            uv run make check
       - name: Run Tests
         run: |
             uv run make test-ci

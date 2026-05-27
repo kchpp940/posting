@@ -10,13 +10,16 @@ from rich.console import Console
 from posting.app import Posting
 from posting.collection import Collection
 from posting.config import Settings
-from posting.locations import get_runtime_path_service
+from posting.locations import (
+    config_file,
+    default_collection_directory,
+    theme_directory,
+)
 from posting.variables import load_variables
 
 
 def create_config_file() -> None:
-    service = get_runtime_path_service()
-    f = service.config_file
+    f = config_file()
     if f.exists():
         return
 
@@ -27,8 +30,7 @@ def create_config_file() -> None:
 
 
 def create_default_collection() -> Path:
-    service = get_runtime_path_service()
-    f = service.default_collection_dir
+    f = default_collection_directory()
     if f.exists():
         return f
 
@@ -74,50 +76,20 @@ def default(collection: str | None = None, env: tuple[str, ...] = ()) -> None:
 @cli.command()
 @click.argument(
     "thing_to_locate",
-    type=click.Choice(
-        [
-            "config",
-            "config-dir",
-            "data",
-            "cache",
-            "state",
-            "logs",
-            "temp",
-            "collection",
-            "themes",
-        ]
-    ),
 )
 def locate(thing_to_locate: str) -> None:
-    service = get_runtime_path_service()
     if thing_to_locate == "config":
         print("Config file:")
-        print(service.config_file)
-    elif thing_to_locate == "config-dir":
-        print("Config directory:")
-        print(service.config_dir)
-    elif thing_to_locate == "data":
-        print("Data directory:")
-        print(service.data_dir)
-    elif thing_to_locate == "cache":
-        print("Cache directory:")
-        print(service.cache_dir)
-    elif thing_to_locate == "state":
-        print("State directory:")
-        print(service.state_dir)
-    elif thing_to_locate == "logs":
-        print("Logs directory:")
-        print(service.log_dir)
-    elif thing_to_locate == "temp":
-        print("Temporary directory:")
-        print(service.temp_dir)
+        print(config_file())
     elif thing_to_locate == "collection":
         print("Default collection directory:")
-        print(service.default_collection_dir)
+        print(default_collection_directory())
     elif thing_to_locate == "themes":
         print("Themes directory:")
-        print(service.theme_dir)
+        print(theme_directory())
     else:
+        # This shouldn't happen because the type annotation should enforce that
+        # the only valid options are "config" and "collection".
         print(f"Unknown thing to locate: {thing_to_locate!r}")
 
 
@@ -145,11 +117,6 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
         output_path = Path(output)
 
     try:
-        runtime_service = get_runtime_path_service()
-        
-        # Initialize logging for CLI commands
-        runtime_service.initialize_logging()
-        
         if type.lower() == "openapi":
             # We defer this import as it takes 64ms on an M4 MacBook Pro,
             # and is only needed for a single CLI command - not for the main TUI.
@@ -158,8 +125,8 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
             spec_type = "OpenAPI"
             collection = import_openapi_spec(spec_path)
             if output_path is None:
-                output_path = runtime_service.get_default_import_output_path(
-                    collection.name
+                output_path = (
+                    Path(default_collection_directory()) / f"{collection.name}"
                 )
 
             output_path.mkdir(parents=True, exist_ok=True)
@@ -171,8 +138,8 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
             spec_type = "Postman"
             collection, postman_collection = import_postman_spec(spec_path, output)
             if output_path is None:
-                output_path = runtime_service.get_default_import_output_path(
-                    collection.name
+                output_path = (
+                    Path(default_collection_directory()) / f"{collection.name}"
                 )
 
             output_path.mkdir(parents=True, exist_ok=True)

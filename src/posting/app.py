@@ -46,7 +46,6 @@ from posting.commands import PostingProvider
 from posting.config import SETTINGS, Settings
 from posting.jump_overlay import JumpOverlay
 from posting.jumper import Jumper
-from posting.locations import get_runtime_path_service
 from posting.scripts import execute_script, uncache_module, Posting as PostingContext
 from posting.themes import (
     BUILTIN_THEMES,
@@ -1273,10 +1272,6 @@ class Posting(App[None], inherit_bindings=False):
 
         super().__init__()
 
-        # Initialize logging using the runtime path service
-        runtime_service = get_runtime_path_service()
-        self._log_file = runtime_service.initialize_logging()
-
         # The animation is set AFTER the app is initialized intentionally,
         # as it needs to override the default approach taken by Textual in
         # App.__init__().
@@ -1670,10 +1665,6 @@ class Posting(App[None], inherit_bindings=False):
             return_code: The return code. Use non-zero values for error codes.
             message: Optional message to display on exit.
         """
-        # Clean up temporary files before exiting
-        runtime_service = get_runtime_path_service()
-        runtime_service.cleanup_temp_files()
-
         self._exit = True
         self._return_value = result
         self._return_code = return_code
