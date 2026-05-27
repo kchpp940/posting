@@ -65,6 +65,11 @@ from posting.widgets.collection.browser import (
     CollectionBrowser,
     CollectionTree,
 )
+from posting.widgets.collection.actions import RequestCreateRequested
+from posting.widgets.collection.messages import (
+    RequestCacheUpdated,
+    RequestSelected,
+)
 from posting.widgets.datatable import PostingDataTable
 from posting.widgets.request.header_editor import HeadersTable
 from posting.messages import HttpResponseReceived
@@ -307,35 +312,32 @@ class MainScreen(Screen[None]):
 
         if script_function is not None:
             try:
-                response_area = self.response_area
-                response_area.log_script_output(
-                    f"[b dim]Running {script_path.name}:{function_name}[/]"
+                script_output = self.response_script_output
+                script_output.log_function_call_start(
+                    f"{script_path.name}:{function_name}"
                 )
 
-                try:
-                    script_output = self.response_script_output
-                    rich_log = script_output.rich_log
-                except NoMatches:
-                    rich_log = None
+                rich_log = script_output.rich_log
 
-                signature = inspect.signature(script_function)
-                num_params = len(signature.parameters)
-
-                if write_logs_to_ui and rich_log is not None:
+                if write_logs_to_ui:
                     stdout_log = RichLogIO(rich_log, "stdout")
                     stderr_log = RichLogIO(rich_log, "stderr")
-                    with redirect_stdout(stdout_log), redirect_stderr(stderr_log):
-                        if num_params > 0:
-                            script_function(*args[:num_params])
-                        else:
-                            script_function()
-                    stdout_log.flush()
-                    stderr_log.flush()
                 else:
+                    stdout_log = sys.stdout
+                    stderr_log = sys.stderr
+                with redirect_stdout(stdout_log), redirect_stderr(stderr_log):
+                    # Ensure we pass in the number of parameters the user has
+                    # implicitly requested in their script.
+                    signature = inspect.signature(script_function)
+                    num_params = len(signature.parameters)
                     if num_params > 0:
                         script_function(*args[:num_params])
                     else:
                         script_function()
+
+                # Ensure any remaining content is flushed
+                stdout_log.flush()
+                stderr_log.flush()
 
             except Exception as e:
                 log.error(f"Error running {function_name} script: {e}")
@@ -357,7 +359,7 @@ class MainScreen(Screen[None]):
     async def send_request(self) -> None:
         try:
             self.url_bar.clear_events()
-            response_area = self.response_area
+            script_output = self.response_script_output
         except NoMatches:
             # The UI is lazily loaded, so the widgets are not guaranteed to be available.
             # If you load the UI then immediately press enter, this method would be called
@@ -366,7 +368,7 @@ class MainScreen(Screen[None]):
             # so it's almost certainly just a mistaken double-tap of the enter key.
             return
 
-        response_area.reset_scripts()
+        script_output.reset()
 
         request_options = self.request_options.to_model()
 
@@ -395,11 +397,11 @@ class MainScreen(Screen[None]):
                         script_context,
                     )
                 except Exception:
-                    self.response_area.set_script_status("setup", "error")
+                    self.response_script_output.set_setup_status("error")
                 else:
-                    self.response_area.set_script_status("setup", "success")
+                    self.response_script_output.set_setup_status("success")
             else:
-                self.response_area.set_script_status("setup", "no-script")
+                self.response_script_output.set_setup_status("no-script")
 
             # Now apply the template
             variables = get_variables()
@@ -438,11 +440,12 @@ class MainScreen(Screen[None]):
                             script_context,
                         )
                     except Exception:
-                        self.response_area.set_script_status("request", "error")
+                        self.response_script_output.set_request_status("error")
+                        # TODO - load the error into the response area, or log it.
                     else:
-                        self.response_area.set_script_status("request", "success")
+                        self.response_script_output.set_request_status("success")
                 else:
-                    self.response_area.set_script_status("request", "no-script")
+                    self.response_script_output.set_request_status("no-script")
                 request = self.build_httpx_request(request_model, client)
 
                 # Prioritise user-defined `User-Agent` header over Posting's default.
@@ -471,45 +474,38 @@ class MainScreen(Screen[None]):
                             script_context,
                         )
                     except Exception:
-                        self.response_area.set_script_status("response", "error")
+                        self.response_script_output.set_response_status("error")
+                        # TODO - load the error into the response area, or log it.
                     else:
-                        self.response_area.set_script_status("response", "success")
+                        self.response_script_output.set_response_status("success")
                 else:
-                    self.response_area.set_script_status("response", "no-script")
+                    self.response_script_output.set_response_status("no-script")
 
         except httpx.ConnectTimeout as connect_timeout:
             log.error("Connect timeout", connect_timeout)
-            error_msg = f"Connect timeout: Couldn't connect within {request_options.timeout} seconds."
-            self.response_area.set_error(error_msg)
             self.notify(
                 severity="error",
                 title="Connect timeout",
-                message=error_msg,
+                message=f"Couldn't connect within {request_options.timeout} seconds.",
             )
         except httpx.ReadTimeout as read_timeout:
             log.error("Read timeout", read_timeout)
-            error_msg = f"Read timeout: Couldn't read data within {request_options.timeout} seconds."
-            self.response_area.set_error(error_msg)
             self.notify(
                 severity="error",
                 title="Read timeout",
-                message=error_msg,
+                message=f"Couldn't read data within {request_options.timeout} seconds.",
             )
         except httpx.WriteTimeout as write_timeout:
             log.error("Write timeout", write_timeout)
-            error_msg = f"Write timeout: Couldn't send data within {request_options.timeout} seconds."
-            self.response_area.set_error(error_msg)
             self.notify(
                 severity="error",
                 title="Write timeout",
-                message=error_msg,
+                message=f"Couldn't send data within {request_options.timeout} seconds.",
             )
         except Exception as e:
             log.error("Error sending request", e)
             log.error("Type of error", type(e))
             self.url_input.add_class("error")
-            error_msg = f"Error: {str(e)}"
-            self.response_area.set_error(error_msg)
             self.notify(
                 severity="error",
                 title="Couldn't send request",
@@ -544,14 +540,14 @@ class MainScreen(Screen[None]):
         elif focus_on_response == "tabs":
             self.response_area.content_tabs.focus()
 
-        self.response_area.set_response(event.response)
+        self.response_area.response = event.response
         self.url_bar.response_status_code = event.response.status_code
         self.url_bar.response_reason_phrase = event.response.reason_phrase
         self.cookies.update(event.response.cookies)
-        self.response_area.clear_trace()
+        self.response_trace.trace_complete()
 
-    @on(CollectionTree.RequestSelected)
-    def on_request_selected(self, event: CollectionTree.RequestSelected) -> None:
+    @on(RequestSelected)
+    def on_request_selected(self, event: RequestSelected) -> None:
         """Load a request model into the UI when a request is selected."""
         self.load_request_model(event.request)
         if focus_on_request_open := self.settings.focus.on_request_open:
@@ -566,9 +562,9 @@ class MainScreen(Screen[None]):
             if target := targets.get(focus_on_request_open):
                 self.set_focus(target)
 
-    @on(CollectionTree.RequestCacheUpdated)
+    @on(RequestCacheUpdated)
     def on_request_cache_updated(
-        self, event: CollectionTree.RequestCacheUpdated
+        self, event: RequestCacheUpdated
     ) -> None:
         """Update the autocomplete suggestions when the request cache is updated."""
         self.url_bar.cached_base_urls = sorted(event.cached_base_urls)
@@ -726,7 +722,9 @@ class MainScreen(Screen[None]):
             # request which the user may already have filled in some data of in
             # the UI.
             request_model = self.build_request_model(self.request_options.to_model())
-            await self.collection_tree.new_request_flow(request_model)
+            self.collection_tree.post_message(
+                RequestCreateRequested(template=request_model, tree=self.collection_tree)
+            )
             # The new request flow is already handling the saving of the request to disk.
             # No further action is required.
             return
@@ -754,72 +752,11 @@ class MainScreen(Screen[None]):
                 timeout=3,
             )
 
-    def save_response_example(self, name: str) -> None:
-        """Save the current response as an example."""
-        response_area = self.response_area
-        try:
-            example = response_area.create_example(name)
-        except ValueError as e:
-            self.notify(severity="error", title="Cannot save example", message=str(e))
-            return
-
-        open_node = self.collection_tree.currently_open
-        if open_node is None:
-            self.notify(
-                severity="error",
-                title="Cannot save example",
-                message="No request is currently open. Save the request first.",
-            )
-            return
-
-        request_model = open_node.data
-        request_model.examples.append(example)
-
-        if request_model.path:
-            request_model.save_to_disk(request_model.path)
-
-        response_area.set_examples(request_model.examples)
-
-        self.collection_browser.update_currently_open_node(request_model)
-
-        self.notify(
-            title="Example saved",
-            message=f'Saved example "{name}"',
-            timeout=3,
-        )
-
-    def delete_response_example(self, example_id: str) -> None:
-        """Delete a saved example response."""
-        response_area = self.response_area
-        example = response_area.get_example(example_id)
-        if not example:
-            return
-
-        open_node = self.collection_tree.currently_open
-        if open_node is None:
-            return
-
-        request_model = open_node.data
-        request_model.examples = [
-            ex for ex in request_model.examples if ex.id != example_id
-        ]
-
-        if request_model.path:
-            request_model.save_to_disk(request_model.path)
-
-        response_area.set_examples(request_model.examples)
-
-        self.collection_browser.update_currently_open_node(request_model)
-
-        self.notify(
-            title="Example deleted",
-            message=f'Deleted example "{example.name}"',
-            timeout=3,
-        )
-
-    async def action_new_request(self) -> None:
+    def action_new_request(self) -> None:
         """Open the new request flow."""
-        await self.collection_tree.new_request_flow(None)
+        self.collection_tree.post_message(
+            RequestCreateRequested(template=None, tree=self.collection_tree)
+        )
 
     def watch_current_layout(self, layout: Literal["horizontal", "vertical"]) -> None:
         """Update the current layout of the app to be horizontal or vertical."""
@@ -972,7 +909,7 @@ class MainScreen(Screen[None]):
 
     async def log_request_trace_event(self, event: Event, info: dict[str, Any]) -> None:
         """Log an event to the request trace."""
-        self.response_area.log_trace_event(event, info)
+        await self.response_trace.log_event(event, info)
         self.url_bar.log_event(event, info)
 
     def build_request_model(self, request_options: Options) -> RequestModel:
@@ -1016,7 +953,6 @@ class MainScreen(Screen[None]):
                 else []
             ),
             scripts=self.request_scripts.to_model(),
-            examples=list(self.response_area.get_examples().values()),
             **request_editor_args,
         )
 
@@ -1130,9 +1066,6 @@ class MainScreen(Screen[None]):
         self.request_options.load_options(request_model.options)
         self.request_auth.load_auth(request_model.auth)
         self.request_scripts.load_scripts(request_model.scripts)
-
-        self.response_area.clear()
-        self.response_area.set_examples(request_model.examples)
 
     def action_toggle_jump_mode(self) -> None:
         self._jumping = not self._jumping

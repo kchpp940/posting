@@ -15,7 +15,7 @@ from posting.widgets.input import PostingInput
 from posting.widgets.text_area import PostingTextArea
 
 if TYPE_CHECKING:
-    from posting.widgets.collection.browser import CollectionNode
+    from posting.widgets.collection.messages import CollectionNode
 
 
 @dataclass

@@ -8,14 +8,13 @@ from typing import Literal
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.css.query import NoMatches
 from textual.reactive import Reactive, reactive
 from textual.widgets import Label, RichLog
 
 from posting.help_data import HelpData
-from posting.widgets.response.response_area import ResponseArea
-from posting.widgets.response.response_state import ResponseState, ScriptStatus
 from posting.widgets.rich_log import PostingRichLog
+
+ScriptStatus = Literal["success", "error", "no-script"]
 
 
 class ScriptOutput(VerticalScroll):
@@ -28,79 +27,70 @@ This log displays the output of scripts that executed during the last request.
 
     BINDING_GROUP_TITLE = "Script Output"
 
+    setup_status: Reactive[ScriptStatus] = reactive("no-script")
+    request_status: Reactive[ScriptStatus] = reactive("no-script")
+    response_status: Reactive[ScriptStatus] = reactive("no-script")
+
     def compose(self) -> ComposeResult:
         self.can_focus = False
         with Horizontal(id="status-bar"):
             with Vertical():
                 yield Label("Setup")
-                yield Label("-", id="setup-status")
+                yield Label(self.setup_status, id="setup-status")
             with Vertical():
                 yield Label("Pre-request")
-                yield Label("-", id="request-status")
+                yield Label(self.request_status, id="request-status")
             with Vertical():
                 yield Label("Post-response")
-                yield Label("-", id="response-status")
+                yield Label(self.response_status, id="response-status")
 
         yield Label("Script output", id="script-output-title")
         yield PostingRichLog(markup=True, highlight=True)
 
-    def on_mount(self) -> None:
-        try:
-            response_area = self.query_ancestor(ResponseArea)
-            response_area.watch(
-                response_area, "response_state", self._on_response_state_changed
-            )
-            self._on_response_state_changed(response_area.response_state)
-        except NoMatches:
-            pass
+    def set_setup_status(self, status: ScriptStatus) -> None:
+        """Set the status of the setup script."""
+        self.setup_status = status
+        self.set_label_status("setup-status", status)
 
-    def _on_response_state_changed(self, state: ResponseState) -> None:
-        self._update_status_labels(state)
-        self._update_logs(state)
+    def set_request_status(self, status: ScriptStatus) -> None:
+        """Set the status of the request."""
+        self.request_status = status
+        self.set_label_status("request-status", status)
 
-    def _update_status_labels(self, state: ResponseState) -> None:
-        self._set_label_status("setup-status", state.script_setup_status)
-        self._set_label_status("request-status", state.script_request_status)
-        self._set_label_status("response-status", state.script_response_status)
+    def set_response_status(self, status: ScriptStatus) -> None:
+        """Set the status of the response."""
+        self.response_status = status
+        self.set_label_status("response-status", status)
 
-    def _set_label_status(self, label_id: str, status: ScriptStatus) -> None:
-        try:
-            label = self.query_one(f"#{label_id}", Label)
-        except NoMatches:
-            return
-
+    def set_label_status(self, label_id: str, status: ScriptStatus) -> None:
+        """Set the status of a label."""
+        label = self.query_one(f"#{label_id}")
         success = status == "success"
         error = status == "error"
         no_script = status == "no-script"
 
-        label.set_class(success, "-success")
-        label.set_class(error, "-error")
-        label.set_class(no_script, "-no-script")
+        if isinstance(label, Label):
+            label.set_class(success, "-success")
+            label.set_class(error, "-error")
+            label.set_class(no_script, "-no-script")
 
-        if success:
-            label.update("Success ✔︎")
-        elif error:
-            label.update("Error ⨯")
-        elif no_script:
-            label.update("-")
+            if success:
+                label.update("Success ✔︎")
+            elif error:
+                label.update("Error ⨯")
+            elif no_script:
+                label.update("-")
 
-    def _update_logs(self, state: ResponseState) -> None:
-        try:
-            rich_log = self.query_one(RichLog)
-        except NoMatches:
-            return
+    def reset(self) -> None:
+        """Reset the output."""
+        self.rich_log.clear()
+        self.set_setup_status("no-script")
+        self.set_request_status("no-script")
+        self.set_response_status("no-script")
 
-        current_log_lines = list(rich_log.lines)
-        current_count = len(current_log_lines)
-
-        if current_count > len(state.script_logs):
-            rich_log.clear()
-            for line in state.script_logs:
-                rich_log.write(line)
-        else:
-            new_lines = state.script_logs[current_count:]
-            for line in new_lines:
-                rich_log.write(line)
+    def log_function_call_start(self, function: str) -> None:
+        """Log the start of a function call."""
+        self.rich_log.write(f"[b dim]Running {function}[/]")
 
     @property
     def rich_log(self) -> RichLog:

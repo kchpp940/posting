@@ -202,9 +202,6 @@ class RequestModel(BaseModel):
     options: Options = Field(default_factory=Options)
     """The options for the request."""
 
-    examples: list[ExampleResponse] = Field(default_factory=list)
-    """Saved example responses for this request."""
-
     def apply_template(self, variables: dict[str, Any]) -> None:
         """Apply the template to the request model."""
         try:
@@ -399,43 +396,6 @@ class RequestModel(BaseModel):
         if isinstance(other, RequestModel):
             return request_sort_key(self) == request_sort_key(other)
         return NotImplemented
-
-
-class ExampleResponse(BaseModel):
-    """A saved example response."""
-
-    id: str
-    """Unique identifier for this example."""
-
-    name: str
-    """Display name for the example."""
-
-    status_code: int
-    """The HTTP status code of the response."""
-
-    reason_phrase: str = ""
-    """The HTTP reason phrase."""
-
-    headers: list[tuple[str, str]] = Field(default_factory=list)
-    """The response headers."""
-
-    body: str = ""
-    """The response body."""
-
-    content_type: str | None = None
-    """The content type of the response."""
-
-    cookies: list[tuple[str, str]] = Field(default_factory=list)
-    """The response cookies."""
-
-    elapsed_ms: float | None = None
-    """The elapsed time in milliseconds."""
-
-    content_size: int | None = None
-    """The size of the response content in bytes."""
-
-    timestamp: float = Field(default_factory=lambda: __import__("time").time())
-    """When the example was saved."""
 
 
 class Contact(BaseModel):
