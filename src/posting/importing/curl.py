@@ -17,6 +17,7 @@ from posting.collection import (
     RequestModel,
     Scripts,
 )
+from posting.path_service import generate_request_filename
 
 
 class CurlImport:
@@ -298,12 +299,13 @@ class CurlImport:
 
         curl_command = self.curl_command.strip()
         description = f"Imported from curl at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}:\n{curl_command}"
+        request_name = generate_request_filename(base_url) or f"{self.method.lower()}-request"
         return RequestModel(
             method=self.method,
             url=base_url,  # Use the URL without query parameters
             headers=headers,
             body=body,
-            name=base_url,
+            name=request_name,
             description=description,
             params=query_params,
             options=options,

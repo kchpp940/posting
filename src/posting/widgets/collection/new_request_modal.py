@@ -9,13 +9,16 @@ from textual.validation import Length, ValidationResult, Validator
 from textual.widgets import Button, Footer, Input, Label
 from textual.widgets.tree import TreeNode
 from posting.files import is_valid_filename, request_file_exists
-
-from posting.save_request import FILE_SUFFIX, generate_request_filename
+from posting.path_service import (
+    FILE_SUFFIX,
+    generate_request_filename,
+    is_valid_directory,
+)
 from posting.widgets.input import PostingInput
 from posting.widgets.text_area import PostingTextArea
 
 if TYPE_CHECKING:
-    from posting.widgets.collection.messages import CollectionNode
+    from posting.widgets.collection.browser import CollectionNode
 
 
 @dataclass
@@ -43,11 +46,6 @@ class FileNameValidator(Validator):
 
 class DirectoryValidator(Validator):
     def validate(self, value: str) -> ValidationResult:
-        def is_valid_directory(value: str) -> bool:
-            if not value or ".." in value or value.startswith("/") or ":" in value:
-                return False
-            return True
-
         return (
             self.success()
             if is_valid_directory(value)

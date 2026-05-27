@@ -32,6 +32,7 @@ from posting.collection import (
     RequestBody,
     RequestModel,
 )
+from posting.path_service import PathAllocation, assign_path_to_request
 
 
 from rich.console import Console
@@ -517,8 +518,10 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
                     )
                     tag_collections[tag] = tag_collection
                     main_collection.children.append(tag_collection)
+                assign_path_to_request(request, tag_collection.path)
                 tag_collection.requests.append(request)
             else:
+                assign_path_to_request(request, main_collection.path)
                 main_collection.requests.append(request)
 
     console.print(f"Imported {len(main_collection.requests)} requests.")

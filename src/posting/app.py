@@ -65,11 +65,6 @@ from posting.widgets.collection.browser import (
     CollectionBrowser,
     CollectionTree,
 )
-from posting.widgets.collection.actions import RequestCreateRequested
-from posting.widgets.collection.messages import (
-    RequestCacheUpdated,
-    RequestSelected,
-)
 from posting.widgets.datatable import PostingDataTable
 from posting.widgets.request.header_editor import HeadersTable
 from posting.messages import HttpResponseReceived
@@ -546,8 +541,8 @@ class MainScreen(Screen[None]):
         self.cookies.update(event.response.cookies)
         self.response_trace.trace_complete()
 
-    @on(RequestSelected)
-    def on_request_selected(self, event: RequestSelected) -> None:
+    @on(CollectionTree.RequestSelected)
+    def on_request_selected(self, event: CollectionTree.RequestSelected) -> None:
         """Load a request model into the UI when a request is selected."""
         self.load_request_model(event.request)
         if focus_on_request_open := self.settings.focus.on_request_open:
@@ -562,9 +557,9 @@ class MainScreen(Screen[None]):
             if target := targets.get(focus_on_request_open):
                 self.set_focus(target)
 
-    @on(RequestCacheUpdated)
+    @on(CollectionTree.RequestCacheUpdated)
     def on_request_cache_updated(
-        self, event: RequestCacheUpdated
+        self, event: CollectionTree.RequestCacheUpdated
     ) -> None:
         """Update the autocomplete suggestions when the request cache is updated."""
         self.url_bar.cached_base_urls = sorted(event.cached_base_urls)
@@ -722,9 +717,7 @@ class MainScreen(Screen[None]):
             # request which the user may already have filled in some data of in
             # the UI.
             request_model = self.build_request_model(self.request_options.to_model())
-            self.collection_tree.post_message(
-                RequestCreateRequested(template=request_model, tree=self.collection_tree)
-            )
+            await self.collection_tree.new_request_flow(request_model)
             # The new request flow is already handling the saving of the request to disk.
             # No further action is required.
             return
@@ -752,11 +745,9 @@ class MainScreen(Screen[None]):
                 timeout=3,
             )
 
-    def action_new_request(self) -> None:
+    async def action_new_request(self) -> None:
         """Open the new request flow."""
-        self.collection_tree.post_message(
-            RequestCreateRequested(template=None, tree=self.collection_tree)
-        )
+        await self.collection_tree.new_request_flow(None)
 
     def watch_current_layout(self, layout: Literal["horizontal", "vertical"]) -> None:
         """Update the current layout of the app to be horizontal or vertical."""

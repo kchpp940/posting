@@ -545,7 +545,10 @@ class Collection(BaseModel):
             readme_path.write_text(self.readme)
             rich.print(f"Saved collection README to {str(readme_path)!r}.")
         for request in self.requests:
-            request.save_to_disk(path / f"{request.name}.posting.yaml")
+            if request.path is None:
+                from posting.path_service import assign_path_to_request
+                assign_path_to_request(request, path)
+            request.save_to_disk(request.path)
         for child in self.children:
             child.save_to_disk(path / child.name)
 
