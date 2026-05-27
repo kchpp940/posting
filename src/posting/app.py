@@ -3,7 +3,7 @@ from contextlib import redirect_stdout, redirect_stderr
 import os
 from pathlib import Path
 import sys
-from typing import Any, Iterable, Literal, Sequence, cast
+from typing import Any, Literal, Sequence, cast
 
 import httpx
 from rich.console import RenderableType
@@ -46,9 +46,11 @@ from posting.commands import PostingProvider
 from posting.config import SETTINGS, Settings
 from posting.jump_overlay import JumpOverlay
 from posting.jumper import Jumper
-from posting.scripts import execute_script, Posting as PostingContext
+from posting.locations import get_runtime_path_service
+from posting.scripts import execute_script, uncache_module, Posting as PostingContext
 from posting.themes import (
     BUILTIN_THEMES,
+    load_user_theme,
     load_user_themes,
 )
 from posting.types import CertTypes, PostingLayout
@@ -56,6 +58,8 @@ from posting.user_host import get_user_host_string
 from posting.variables import (
     SubstitutionError,
     get_variables,
+    load_variables,
+    update_variables,
 )
 from posting.version import VERSION
 from posting.widgets.collection.browser import (
@@ -1267,27 +1271,11 @@ class Posting(App[None], inherit_bindings=False):
         session (until the app is quit). This can be done via the scripting
         interface: pre-request or post-response scripts."""
 
-        from posting.watcher import WatcherRegistry
-        from posting.watcher_controller import FileWatchController
-
-        self.file_watcher_registry = WatcherRegistry()
-        """Single registry that owns all file-system watchers.
-
-        All watched paths (collection, env, theme) are registered here.
-        When settings change or paths are added/removed, the registry is
-        updated and the underlying watcher is restarted with the new path
-        set, ensuring no OS watchers are left dangling.
-        """
-
-        self.file_watcher_controller: FileWatchController | None = None
-        """Controller that maps watcher events to application actions.
-
-        Created lazily in :meth:`_setup_file_watchers` because it depends
-        on ``self.main_screen`` which isn't available until after
-        :meth:`get_default_screen` is called.
-        """
-
         super().__init__()
+
+        # Initialize logging using the runtime path service
+        runtime_service = get_runtime_path_service()
+        self._log_file = runtime_service.initialize_logging()
 
         # The animation is set AFTER the app is initialized intentionally,
         # as it needs to override the default approach taken by Textual in
@@ -1316,128 +1304,93 @@ class Posting(App[None], inherit_bindings=False):
         else:
             footer.compact = is_compact
 
-    @work(exclusive=True, group="file-watcher")
-    async def watch_files(self) -> None:
-        """Single unified watcher for collection, environment, script, and theme files.
+    @work(exclusive=True, group="environment-watcher")
+    async def watch_environment_files(self) -> None:
+        """Watching files that were passed in as the environment."""
 
-        This coroutine owns the event stream from
-        :attr:`file_watcher_registry`. Each batch is passed to
-        :attr:`file_watcher_controller`, which maps events to concrete
-        application actions via callbacks. The watcher layer
-        (``posting.watcher``) only produces typed event batches - it has
-        no knowledge of the UI.
+        from watchfiles import awatch
 
-        Registrations are set up in :meth:`_setup_file_watchers` and can
-        be updated at runtime via :meth:`_update_watcher_for_setting`,
-        :meth:`_update_env_file_paths`, etc.
-        """
+        async for changes in awatch(*self.environment_files):
+            # Reload the variables from the environment files.
+            load_variables(
+                self.environment_files,
+                self.settings.use_host_environment,
+                avoid_cache=True,
+            )
+            # Overlay the session variables on top of the environment variables.
+            update_variables(self.session_env)
 
-        controller = self.file_watcher_controller
-        if controller is None:
-            return
-
-        async for batch in self.file_watcher_registry.events():
-            controller.handle_batch(batch)
-
-    def _setup_file_watchers(self) -> None:
-        """Register all watchers and create the controller based on current settings.
-
-        This is called during :meth:`on_mount`. Each named registration
-        is enabled or disabled based on the corresponding ``watch_*``
-        setting. The controller is created here (rather than in
-        ``__init__``) because it needs access to ``self.main_screen``.
-        """
-
-        from posting.watcher import WatcherRegistry
-        from posting.watcher_controller import FileWatchController
-
-        registry = self.file_watcher_registry
-
-        # ---- collection (request + script files) ----
-        registry.register(
-            name="collection",
-            paths=[self.collection.path],
-            classifier=WatcherRegistry.collection_classifier(),
-            enabled=self.settings.watch_collection_files,
-        )
-
-        # ---- environment files ----
-        if self.environment_files:
-            registry.register(
-                name="environment",
-                paths=self.environment_files,
-                classifier=WatcherRegistry.env_classifier(),
-                enabled=self.settings.watch_env_files,
+            # Notify the app that the environment has changed,
+            # which will trigger a reload of the variables in the relevant widgets.
+            # Widgets subscribed to this signal can reload as needed.
+            # For example, AutoComplete dropdowns will want to reload their
+            # candidate variables when the environment changes.
+            self.env_changed_signal.publish(None)
+            self.notify(
+                title="Environment changed",
+                message=f"Reloaded {len(changes)} dotenv files",
+                timeout=3,
             )
 
-        # ---- theme files ----
-        theme_paths: list[Path] = [self.settings.theme_directory]
+    @work(exclusive=True, group="collection-watcher")
+    async def watch_collection_files(self) -> None:
+        """Watching specific files within the collection directory."""
+
+        from watchfiles import awatch, Change
+
+        async for changes in awatch(self.collection.path):
+            for change_type, file_path in changes:
+                if file_path.endswith(".py"):
+                    if change_type in (
+                        Change.deleted,
+                        Change.modified,
+                    ):
+                        # If a Python file was updated, then we want to clear
+                        # the script module cache for the app so that modules
+                        # are reloaded on the next request being sent.
+                        # Without this, we'd hit the module cache and simply
+                        # re-execute the previously cached module.
+                        uncache_module(file_path)
+                        file_path_object = Path(file_path)
+                        file_name = file_path_object.name
+                        self.notify(
+                            f"Reloaded {file_name!r}",
+                            title="Script reloaded",
+                            timeout=2,
+                        )
+                    if change_type in (Change.added, Change.deleted):
+                        # TODO - update the autocompletion
+                        # of the available scripts.
+                        pass
+
+    @work(exclusive=True, group="theme-watcher")
+    async def watch_themes(self) -> None:
+        """Watching the theme directory for changes."""
+
+        from watchfiles import awatch
+
+        paths_to_watch = {self.settings.theme_directory}
+        
         if self.settings.theme_directory.exists():
             for p in self.settings.theme_directory.iterdir():
                 if p.is_symlink():
-                    theme_paths.append(p.resolve().parent)
-        registry.register(
-            name="theme",
-            paths=theme_paths,
-            classifier=WatcherRegistry.theme_classifier(),
-            enabled=self.settings.watch_themes,
-        )
+                    paths_to_watch.add(p.resolve().parent)
 
-        # ---- create the controller ----
-        self.file_watcher_controller = FileWatchController(
-            environment_files=self.environment_files,
-            session_env=self.session_env,
-            use_host_environment=self.settings.use_host_environment,
-            on_notify=self.notify,
-            on_env_reloaded=lambda: self.env_changed_signal.publish(None),
-            on_collection_changed=lambda: (
-                self.main_screen.collection_browser.reload_from_disk()
-            ),
-            on_theme_changed=self._apply_theme,
-            current_theme_name=lambda: self.theme,
-        )
-
-    def _apply_theme(self, theme: Theme) -> None:
-        """Apply a reloaded theme to the app."""
-        self.register_theme(theme)
-        self.set_reactive(type(self).theme, theme.name)
-        self._watch_theme(theme.name)
-
-    def _update_watcher_for_setting(
-        self, name: str, enabled: bool
-    ) -> None:
-        """Enable or disable a named watcher registration.
-
-        Call this when the corresponding ``watch_*`` setting changes at
-        runtime. The old watcher is stopped cleanly and a new one is
-        started with the updated registration set.
-        """
-
-        if enabled:
-            self.file_watcher_registry.enable(name)
-        else:
-            self.file_watcher_registry.disable(name)
-
-    def _update_env_file_paths(self, paths: Iterable[Path]) -> None:
-        """Update the set of watched environment files.
-
-        Call this when env files are added or removed at runtime (e.g.
-        via the env dialog).
-        """
-
-        self.file_watcher_registry.update_paths("environment", paths)
-        if self.file_watcher_controller is not None:
-            self.file_watcher_controller.update_environment_files(paths)
-
-    def _update_theme_paths(self) -> None:
-        """Re-scan the theme directory and update watched paths."""
-
-        theme_paths: list[Path] = [self.settings.theme_directory]
-        if self.settings.theme_directory.exists():
-            for p in self.settings.theme_directory.iterdir():
-                if p.is_symlink():
-                    theme_paths.append(p.resolve().parent)
-        self.file_watcher_registry.update_paths("theme", theme_paths)
+        async for changes in awatch(*paths_to_watch):
+            for _change_type, file_path in changes:
+                if file_path.endswith((".yml", ".yaml")):
+                    try:
+                        theme = load_user_theme(Path(file_path))
+                    except Exception as e:
+                        log.warning(f"Couldn't load theme from {str(file_path)}: {e}.")
+                        continue
+                    if theme and theme.name == self.theme:
+                        self.register_theme(theme)
+                        self.set_reactive(App.theme, theme.name)
+                        try:
+                            self._watch_theme(theme.name)
+                        except Exception as e:
+                            log.warning(f"Error refreshing CSS: {e}")
 
     def on_mount(self) -> None:
         settings = self.settings
@@ -1493,12 +1446,14 @@ class Posting(App[None], inherit_bindings=False):
 
         self.spacing = self.settings.spacing
 
-        # Set up file watchers for collection/env/theme files. Registrations
-        # are created with their enabled flag set from the corresponding
-        # ``watch_*`` setting. The watcher worker is always started so that
-        # toggling settings at runtime works correctly.
-        self._setup_file_watchers()
-        self.watch_files()
+        if self.settings.watch_env_files:
+            self.watch_environment_files()
+
+        if self.settings.watch_collection_files:
+            self.watch_collection_files()
+
+        if self.settings.watch_themes:
+            self.watch_themes()
 
     def get_default_screen(self) -> MainScreen:
         self.main_screen = MainScreen(
@@ -1715,6 +1670,10 @@ class Posting(App[None], inherit_bindings=False):
             return_code: The return code. Use non-zero values for error codes.
             message: Optional message to display on exit.
         """
+        # Clean up temporary files before exiting
+        runtime_service = get_runtime_path_service()
+        runtime_service.cleanup_temp_files()
+
         self._exit = True
         self._return_value = result
         self._return_code = return_code

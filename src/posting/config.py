@@ -11,7 +11,7 @@ from pydantic_settings import (
 )
 from textual.types import AnimationLevel
 
-from posting.locations import config_file, theme_directory
+from posting.locations import get_location_service
 from posting.types import PostingLayout
 
 
@@ -126,7 +126,7 @@ class Settings(BaseSettings):
     theme: str = Field(default="galaxy")
     """The name of the theme to use."""
 
-    theme_directory: Path = Field(default=theme_directory())
+    theme_directory: Path = Field(default_factory=lambda: get_location_service().theme_dir)
     """The directory containing user themes."""
 
     load_user_themes: bool = Field(default=True)
@@ -224,11 +224,13 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
+        service = get_runtime_path_service()
         config_from_env = os.getenv("POSTING_CONFIG_FILE")
         if config_from_env:
             conf_file = Path(config_from_env).resolve()
+            service.set_config_file(conf_file)
         else:
-            conf_file = config_file()
+            conf_file = service.config_file
 
         default_sources = (
             init_settings,

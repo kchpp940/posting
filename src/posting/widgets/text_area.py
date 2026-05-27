@@ -1,7 +1,5 @@
-import os
 import shlex
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -23,6 +21,7 @@ from typing_extensions import Literal
 
 from posting.config import SETTINGS
 from posting.exit_codes import GENERAL_ERROR
+from posting.locations import get_runtime_path_service
 from posting.themes import Theme
 from posting.widgets.select import PostingSelect
 
@@ -237,12 +236,10 @@ class PostingTextArea(TextArea):
         else:
             suffix = ""
 
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
-            temp_file_name = temp_file.name
-            temp_file.write(self.text.encode("utf-8"))
-            temp_file.flush()
+        runtime_service = get_runtime_path_service()
+        temp_file_path = runtime_service.create_temp_file_for_editor(self.text, suffix=suffix)
 
-        editor_args.append(temp_file_name)
+        editor_args.append(str(temp_file_path))
 
         with self.app.suspend():
             try:
@@ -254,11 +251,10 @@ class PostingTextArea(TextArea):
                     message=f"The command [b]{command}[/b] failed to run.",
                 )
 
-        with open(temp_file_name, "r", encoding="utf-8") as temp_file:
-            if not self.read_only:
-                self.text = temp_file.read()
+        if not self.read_only:
+            self.text = temp_file_path.read_text(encoding="utf-8")
 
-        os.remove(temp_file_name)
+        temp_file_path.unlink()
         self.app.refresh()
 
     def on_key(self, event: events.Key) -> None:

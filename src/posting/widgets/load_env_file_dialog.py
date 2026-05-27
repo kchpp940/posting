@@ -14,7 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static
 from textual_autocomplete import DropdownItem, PathAutoComplete, TargetState
 
-from posting.locations import config_directory
+from posting.locations import get_runtime_path_service
 from posting.variables import load_variables, update_variables
 from posting.widgets.input import PostingInput
 
@@ -82,7 +82,7 @@ class EnvFilePathAutoComplete(PathAutoComplete):
         disabled: bool = False,
     ) -> None:
         self.working_directory = working_directory
-        self._config_directory = config_directory()
+        self._config_directory = get_runtime_path_service().config_dir
         super().__init__(
             target=target,
             path=working_directory,
