@@ -3,7 +3,7 @@ from textual_autocomplete import DropdownItem, TargetState
 from posting.help_data import HelpData
 from posting.highlighters import VariableHighlighter
 from posting.themes import Theme, VariableStyles
-from posting.variables import VARIABLE_CONTROLLER, VariableSnapshot
+from posting.variables import get_variables
 from posting.widgets.input import PostingInput
 
 from posting.widgets.variable_autocomplete import VariableAutoComplete
@@ -43,14 +43,6 @@ Press `tab` to both insert *and* shift focus.
             target=self,
         )
         self.screen.mount(self.auto_complete)
-        VARIABLE_CONTROLLER.subscribe(self._on_variables_changed)
-    
-    def on_unmount(self) -> None:
-        VARIABLE_CONTROLLER.unsubscribe(self._on_variables_changed)
-    
-    def _on_variables_changed(self, snapshot: VariableSnapshot) -> None:
-        """Refresh the input when variables change to update highlighting."""
-        self.refresh()
 
     def on_theme_change(self, theme: Theme) -> None:
         """Callback which fires when the app-level theme changes in order
@@ -67,7 +59,4 @@ Press `tab` to both insert *and* shift focus.
         self.refresh()
 
     def _get_variable_candidates(self, target_state: TargetState) -> list[DropdownItem]:
-        return [
-            DropdownItem(main=name) 
-            for name in VARIABLE_CONTROLLER.get_variable_candidates()
-        ]
+        return [DropdownItem(main=f"${variable}") for variable in get_variables()]

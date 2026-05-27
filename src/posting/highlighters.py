@@ -4,11 +4,12 @@ from rich.style import Style
 from rich.text import Text
 from textual.widgets import Input
 from posting.themes import UrlStyles, VariableStyles
+
 from posting.variables import (
-    VARIABLE_CONTROLLER,
     find_variable_end,
     find_variable_start,
     find_variables,
+    get_variables,
     is_cursor_within_variable,
 )
 
@@ -31,25 +32,10 @@ def highlight_url(text: Text, styles: UrlStyles) -> None:
             text.stylize(styles.separator or "dim b", index, index + 1)
 
 
-def highlight_variables(
-    text: Text, 
-    styles: VariableStyles, 
-    variables: dict[str, object] | None = None
-) -> None:
-    """Highlight variables in the text.
-    
-    Args:
-        text: The Rich Text to highlight.
-        styles: The variable styles to use.
-        variables: Optional dict of available variables. If None,
-                   uses the VARIABLE_CONTROLLER snapshot.
-    """
-    if variables is None:
-        variables = VARIABLE_CONTROLLER.snapshot().as_dict()
-    
+def highlight_variables(text: Text, styles: VariableStyles) -> None:
     for match in find_variables(text.plain):
         variable_name, start, end = match
-        if variable_name not in variables:
+        if variable_name not in get_variables():
             text.stylize(Style.parse(styles.unresolved or "dim"), start, end)
         else:
             text.stylize(Style.parse(styles.resolved or ""), start, end)

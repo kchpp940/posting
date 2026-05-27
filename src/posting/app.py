@@ -55,12 +55,11 @@ from posting.themes import (
 from posting.types import CertTypes, PostingLayout
 from posting.user_host import get_user_host_string
 from posting.variables import (
-    VARIABLE_CONTROLLER,
     SubstitutionError,
+    get_variables,
     load_variables,
     update_variables,
 )
-from posting.request_builder import RequestBuilder
 from posting.version import VERSION
 from posting.widgets.collection.browser import (
     CollectionBrowser,
@@ -88,6 +87,7 @@ from posting.widgets.response.response_area import ResponseArea
 from posting.widgets.response.response_trace import Event, ResponseTrace
 from posting.widgets.response.script_output import ScriptOutput
 from posting.widgets.rich_log import RichLogIO
+from posting.startup_check import validate_export_proxy, StartupValidationError
 from posting.xresources import load_xresources_themes
 
 
@@ -399,6 +399,14 @@ class MainScreen(Screen[None]):
             else:
                 self.response_script_output.set_setup_status("no-script")
 
+            # Now apply the template
+            variables = get_variables()
+            try:
+                request_model.apply_template(variables)
+            except SubstitutionError as e:
+                log.error(e)
+                raise
+
             verify_ssl = request_model.options.verify_ssl
             verify: str | bool = verify_ssl
             if verify_ssl and cert_config.ca_bundle is not None:
@@ -434,19 +442,7 @@ class MainScreen(Screen[None]):
                         self.response_script_output.set_request_status("success")
                 else:
                     self.response_script_output.set_request_status("no-script")
-
-                # Build the fully resolved request with variable substitution
-                variables_snapshot = VARIABLE_CONTROLLER.snapshot()
-                try:
-                    request = RequestBuilder.build_resolved_request(
-                        request_model,
-                        variables_snapshot,
-                        client,
-                        trace_callback=self.log_request_trace_event,
-                    )
-                except SubstitutionError as e:
-                    log.error(e)
-                    raise
+                request = self.build_httpx_request(request_model, client)
 
                 # Prioritise user-defined `User-Agent` header over Posting's default.
                 if "User-Agent" not in request.headers or request.headers.get(
@@ -825,6 +821,17 @@ class MainScreen(Screen[None]):
         """Keep URL highlighting in sync when values change via editor."""
         self.url_input.highlighter.set_path_params(event.params)
         self.url_input.refresh()
+
+    def build_httpx_request(
+        self,
+        request_model: RequestModel,
+        client: httpx.AsyncClient,
+    ) -> httpx.Request:
+        """Build an httpx request from the UI."""
+        request = request_model.to_httpx(client)
+        request.extensions = {"trace": self.log_request_trace_event}
+
+        return request
 
     @on(Input.Changed, selector="UrlInput")
     def on_url_changed(self, event: Input.Changed) -> None:
@@ -1295,24 +1302,26 @@ class Posting(App[None], inherit_bindings=False):
 
     @work(exclusive=True, group="environment-watcher")
     async def watch_environment_files(self) -> None:
-        """Watching files that were passed in as the environment.
-        
-        Uses the centralized VariableStore which handles:
-        - Reloading env files
-        - Merging with host environment
-        - Overlaying session variables
-        - Cache invalidation
-        - Notifying subscribers (including publishing env_changed_signal)
-        """
+        """Watching files that were passed in as the environment."""
 
         from watchfiles import awatch
 
         async for changes in awatch(*self.environment_files):
+            # Reload the variables from the environment files.
             load_variables(
                 self.environment_files,
                 self.settings.use_host_environment,
+                avoid_cache=True,
             )
+            # Overlay the session variables on top of the environment variables.
             update_variables(self.session_env)
+
+            # Notify the app that the environment has changed,
+            # which will trigger a reload of the variables in the relevant widgets.
+            # Widgets subscribed to this signal can reload as needed.
+            # For example, AutoComplete dropdowns will want to reload their
+            # candidate variables when the environment changes.
+            self.env_changed_signal.publish(None)
             self.notify(
                 title="Environment changed",
                 message=f"Reloaded {len(changes)} dotenv files",
@@ -1467,6 +1476,17 @@ class Posting(App[None], inherit_bindings=False):
             main_screen.request_options.to_model()
         )
 
+        try:
+            validate_export_proxy(request_model.options.proxy_url)
+        except StartupValidationError as e:
+            self.notify(
+                title="Invalid proxy configuration",
+                message=str(e),
+                severity="error",
+                timeout=8,
+            )
+            return
+
         # There are two options in the command palette for exporting to curl.
         # Users can choose to run setup scripts attached to the request in order to
         # set variables etc. or they can choose to skip setup scripts entirely.
@@ -1485,12 +1505,9 @@ class Posting(App[None], inherit_bindings=False):
                     severity="error",
                 )
 
-        variables_snapshot = VARIABLE_CONTROLLER.snapshot()
+        variables = get_variables()
         try:
-            resolved_model = RequestBuilder.apply_template_to_model(
-                request_model,
-                variables_snapshot,
-            )
+            request_model.apply_template(variables)
         except SubstitutionError as e:
             log.error(e)
             self.notify(
@@ -1500,7 +1517,7 @@ class Posting(App[None], inherit_bindings=False):
             )
             pass
 
-        curl_command = resolved_model.to_curl(
+        curl_command = request_model.to_curl(
             extra_args=self.settings.curl_export_extra_args
         )
 
@@ -1537,6 +1554,17 @@ class Posting(App[None], inherit_bindings=False):
         request_model = main_screen.build_request_model(
             main_screen.request_options.to_model()
         )
+
+        try:
+            validate_export_proxy(request_model.options.proxy_url)
+        except StartupValidationError as e:
+            self.notify(
+                title="Invalid proxy configuration",
+                message=str(e),
+                severity="error",
+                timeout=8,
+            )
+            return
 
         # Serialize to YAML similar to save_to_disk
         from posting.yaml import dump

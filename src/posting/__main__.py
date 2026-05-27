@@ -3,6 +3,7 @@
 from pathlib import Path
 import click
 import os
+import sys
 
 from click_default_group import DefaultGroup
 from rich.console import Console
@@ -14,6 +15,11 @@ from posting.locations import (
     config_file,
     default_collection_directory,
     theme_directory,
+)
+from posting.startup_check import (
+    StartupValidationError,
+    validate_tui_startup,
+    validate_import_output,
 )
 from posting.variables import load_variables
 
@@ -115,6 +121,11 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
     output_path = None
     if output:
         output_path = Path(output)
+        try:
+            validate_import_output(output_path)
+        except StartupValidationError as e:
+            console.print(f"[bold red]Configuration error:[/] {e}")
+            sys.exit(1)
 
     try:
         if type.lower() == "openapi":
@@ -197,7 +208,21 @@ def make_posting(
     using_default_collection: bool = False,
 ) -> Posting:
     """Return a Posting instance with the given collection and environment."""
-    collection_tree = Collection.from_directory(str(collection.resolve()))
+    try:
+        result = validate_tui_startup(
+            collection=collection if collection else None,
+            env=env,
+        )
+    except StartupValidationError as e:
+        console = Console()
+        console.print(f"[bold red]Configuration error:[/] {e}")
+        sys.exit(1)
+
+    for warning in result.warnings:
+        console = Console()
+        console.print(f"[yellow]Warning:[/] {warning}")
+
+    collection_tree = Collection.from_directory(str(result.collection_path.resolve()))
 
     # if env empty then load current directory posting.env file if it exists
     if not env and os.path.exists("posting.env"):
@@ -205,7 +230,7 @@ def make_posting(
 
     env_paths = tuple(Path(e).resolve() for e in env)
     settings = Settings(_env_file=env_paths)  # type: ignore[call-arg]
-    load_variables(env_paths, settings.use_host_environment)
+    load_variables(env_paths, settings.use_host_environment, avoid_cache=True)
 
     return Posting(settings, env_paths, collection_tree, not using_default_collection)
 

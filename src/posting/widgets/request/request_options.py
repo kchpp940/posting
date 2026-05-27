@@ -6,6 +6,7 @@ from textual.events import DescendantFocus
 from textual.widgets import Checkbox, Input, Label, Static
 
 from posting.collection import Options
+from posting.startup_check import validate_proxy_url
 from posting.widgets.variable_input import VariableInput
 
 
@@ -123,7 +124,22 @@ class RequestOptions(VerticalScroll):
     @on(Input.Changed, selector="#proxy-url")
     def on_proxy_url_changed(self, event: Input.Changed) -> None:
         """Handle the input change event."""
-        self.options.proxy_url = event.value
+        proxy_url = event.value
+        if proxy_url:
+            error = validate_proxy_url(proxy_url)
+            if error:
+                event.input.add_class("error")
+                self.notify(
+                    title="Invalid proxy URL",
+                    message=error,
+                    severity="warning",
+                    timeout=5,
+                )
+            else:
+                event.input.remove_class("error")
+        else:
+            event.input.remove_class("error")
+        self.options.proxy_url = proxy_url
 
     @on(Input.Changed, selector="#timeout")
     def on_timeout_changed(self, event: Input.Changed) -> None:

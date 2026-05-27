@@ -7,10 +7,10 @@ from textual_autocomplete import (
 )
 
 from posting.variables import (
-    VARIABLE_CONTROLLER,
     find_variable_end,
     find_variable_start,
     get_variable_at_cursor,
+    get_variables,
     is_cursor_within_variable,
 )
 
@@ -43,15 +43,10 @@ class VariableAutoComplete(AutoComplete):
             disabled=disabled,
         )
         if variable_candidates is None:
-            variable_candidates = self._default_variable_candidates
+            variable_candidates = [
+                DropdownItem(main=f"${variable}") for variable in get_variables()
+            ]
         self.variable_candidates = variable_candidates
-    
-    def _default_variable_candidates(self, target_state: TargetState) -> list[DropdownItem]:
-        """Get variable candidates from VARIABLE_CONTROLLER for freshness."""
-        return [
-            DropdownItem(main=name) 
-            for name in VARIABLE_CONTROLLER.get_variable_candidates()
-        ]
 
     def get_candidates(self, target_state: TargetState) -> list[DropdownItem]:
         cursor = target_state.cursor_position
