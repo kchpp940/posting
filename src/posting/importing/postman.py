@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from pathlib import Path
 import json
 import re
+from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError as PydanticValidationError
 
 from rich.console import Console
+
+from posting.errors import FileError, ValidationError
 
 from posting.collection import (
     APIInfo,
@@ -208,10 +210,28 @@ def import_postman_spec(
     console.print(f"Importing Postman spec from {spec_path!r}.")
 
     spec_path = Path(spec_path)
-    with open(spec_path, "r") as file:
-        spec_dict = json.load(file)
 
-    spec = PostmanCollection(**spec_dict)
+    try:
+        with open(spec_path, "r") as file:
+            spec_dict = json.load(file)
+    except IOError as e:
+        raise FileError(
+            message=f"Cannot read spec file: {spec_path}",
+            details=str(e),
+        ) from e
+    except json.JSONDecodeError as e:
+        raise ValidationError(
+            message=f"Invalid JSON in spec file: {spec_path}",
+            details=str(e),
+        ) from e
+
+    try:
+        spec = PostmanCollection(**spec_dict)
+    except PydanticValidationError as e:
+        raise ValidationError(
+            message=f"Invalid Postman collection format: {spec_path}",
+            details=str(e),
+        ) from e
 
     info = APIInfo(
         title=spec.info["name"],

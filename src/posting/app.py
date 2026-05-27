@@ -46,7 +46,9 @@ from posting.commands import PostingProvider
 from posting.config import SETTINGS, Settings
 from posting.jump_overlay import JumpOverlay
 from posting.jumper import Jumper
-from posting.scripts import execute_script, uncache_module, Posting as PostingContext
+from posting.errors import AppError, ExportError
+from posting.tui_errors import to_notification
+from posting.scripts import Posting as PostingContext, execute_script, uncache_module
 from posting.themes import (
     BUILTIN_THEMES,
     load_user_theme,
@@ -87,7 +89,6 @@ from posting.widgets.response.response_area import ResponseArea
 from posting.widgets.response.response_trace import Event, ResponseTrace
 from posting.widgets.response.script_output import ScriptOutput
 from posting.widgets.rich_log import RichLogIO
-from posting.startup_check import validate_export_proxy, StartupValidationError
 from posting.xresources import load_xresources_themes
 
 
@@ -297,6 +298,15 @@ class MainScreen(Screen[None]):
             script_function = execute_script(
                 self.collection.path, script_path, function_name
             )
+        except AppError as e:
+            log.error(f"Error loading script {function_name}: {e}")
+            message, title, severity = to_notification(e)
+            self.notify(
+                severity=severity,
+                title=title,
+                message=message,
+            )
+            raise
         except Exception as e:
             log.error(f"Error loading script {function_name}: {e}")
             self.notify(
@@ -335,6 +345,15 @@ class MainScreen(Screen[None]):
                 stdout_log.flush()
                 stderr_log.flush()
 
+            except AppError as e:
+                log.error(f"Error running {function_name} script: {e}")
+                message, title, severity = to_notification(e)
+                self.notify(
+                    severity=severity,
+                    title=title,
+                    message=message,
+                )
+                raise
             except Exception as e:
                 log.error(f"Error running {function_name} script: {e}")
                 self.notify(
@@ -1476,17 +1495,6 @@ class Posting(App[None], inherit_bindings=False):
             main_screen.request_options.to_model()
         )
 
-        try:
-            validate_export_proxy(request_model.options.proxy_url)
-        except StartupValidationError as e:
-            self.notify(
-                title="Invalid proxy configuration",
-                message=str(e),
-                severity="error",
-                timeout=8,
-            )
-            return
-
         # There are two options in the command palette for exporting to curl.
         # Users can choose to run setup scripts attached to the request in order to
         # set variables etc. or they can choose to skip setup scripts entirely.
@@ -1498,6 +1506,9 @@ class Posting(App[None], inherit_bindings=False):
                     False,
                     PostingContext(self),
                 )
+            except AppError as e:
+                message, title, severity = to_notification(e)
+                self.notify(message, title=title, severity=severity)
             except Exception:
                 self.notify(
                     "Error running setup script",
@@ -1517,9 +1528,18 @@ class Posting(App[None], inherit_bindings=False):
             )
             pass
 
-        curl_command = request_model.to_curl(
-            extra_args=self.settings.curl_export_extra_args
-        )
+        try:
+            curl_command = request_model.to_curl(
+                extra_args=self.settings.curl_export_extra_args
+            )
+        except Exception as e:
+            export_error = ExportError(
+                message="Failed to generate curl command",
+                details=str(e),
+            )
+            message, title, severity = to_notification(export_error)
+            self.notify(message, title=title, severity=severity)
+            return
 
         if os.getenv("TERM_PROGRAM") == "Apple_Terminal":
             # Apple terminal doesn't support OSC 52, so we need to use
@@ -1529,12 +1549,12 @@ class Posting(App[None], inherit_bindings=False):
 
                 pyperclip.copy(curl_command)
             except Exception as exc:
-                self.notify(
-                    str(exc),
-                    title="Clipboard error",
-                    severity="error",
-                    timeout=10,
+                export_error = ExportError(
+                    message="Failed to copy to clipboard",
+                    details=str(exc),
                 )
+                message, title, severity = to_notification(export_error)
+                self.notify(message, title=title, severity=severity, timeout=10)
             else:
                 self.notify(escape(curl_command), title="Copied to clipboard")
         else:
@@ -1555,27 +1575,25 @@ class Posting(App[None], inherit_bindings=False):
             main_screen.request_options.to_model()
         )
 
-        try:
-            validate_export_proxy(request_model.options.proxy_url)
-        except StartupValidationError as e:
-            self.notify(
-                title="Invalid proxy configuration",
-                message=str(e),
-                severity="error",
-                timeout=8,
-            )
-            return
-
         # Serialize to YAML similar to save_to_disk
         from posting.yaml import dump
 
-        content = request_model.model_dump(exclude_defaults=True, exclude_none=True)
-        yaml_content = dump(
-            content,
-            None,
-            sort_keys=False,
-            allow_unicode=True,
-        )
+        try:
+            content = request_model.model_dump(exclude_defaults=True, exclude_none=True)
+            yaml_content = dump(
+                content,
+                None,
+                sort_keys=False,
+                allow_unicode=True,
+            )
+        except Exception as e:
+            export_error = ExportError(
+                message="Failed to serialize request to YAML",
+                details=str(e),
+            )
+            message, title, severity = to_notification(export_error)
+            self.notify(message, title=title, severity=severity)
+            return
 
         if os.getenv("TERM_PROGRAM") == "Apple_Terminal":
             try:
@@ -1583,12 +1601,12 @@ class Posting(App[None], inherit_bindings=False):
 
                 pyperclip.copy(yaml_content)
             except Exception as exc:
-                self.notify(
-                    str(exc),
-                    title="Clipboard error",
-                    severity="error",
-                    timeout=10,
+                export_error = ExportError(
+                    message="Failed to copy to clipboard",
+                    details=str(exc),
                 )
+                message, title, severity = to_notification(export_error)
+                self.notify(message, title=title, severity=severity, timeout=10)
             else:
                 self.notify("YAML copied to clipboard", title="Copied to clipboard")
         else:

@@ -3,12 +3,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Callable, Any
+from typing import TYPE_CHECKING, Any, Callable
 import threading
 
 from httpx import Response
 from textual.notifications import SeverityLevel
 
+from posting.errors import FileError, InternalError, ValidationError
 from posting.collection import RequestModel
 from posting.variables import get_variables, update_variables
 
@@ -134,20 +135,25 @@ def execute_script(
         The extracted function if found, None otherwise.
 
     Raises:
-        FileNotFoundError: If the script file does not exist or is outside the collection.
-        Exception: If there's an error during script execution.
+        FileError: If the script file does not exist or is outside the collection.
+        ValidationError: If the script has syntax errors or is invalid.
+        InternalError: If there's an unexpected error during script execution.
     """
     # Ensure the script_path is relative to the collection root
     full_script_path = (collection_root / script_path).resolve()
 
     # Check if the script is within the collection root
     if not full_script_path.is_relative_to(collection_root):
-        raise FileNotFoundError(
-            f"Script path {script_path} is outside the collection root"
+        raise FileError(
+            message=f"Script path {script_path} is outside the collection root",
+            details=f"Collection root: {collection_root}",
         )
 
     if not full_script_path.is_file():
-        raise FileNotFoundError(f"Script not found: {full_script_path}")
+        raise FileError(
+            message=f"Script not found: {full_script_path}",
+            details="Check the script path in your request configuration",
+        )
 
     script_dir = full_script_path.parent
     module_name = full_script_path.stem
@@ -157,6 +163,21 @@ def execute_script(
         sys.path.insert(0, str(script_dir))
         module = _import_script_as_module(full_script_path, module_name, module_key)
         return _validate_function(getattr(module, function_name, None))
+    except SyntaxError as e:
+        raise ValidationError(
+            message=f"Syntax error in script {full_script_path}",
+            details=str(e),
+        ) from e
+    except ImportError as e:
+        raise ValidationError(
+            message=f"Failed to import script {full_script_path}",
+            details=str(e),
+        ) from e
+    except Exception as e:
+        raise InternalError(
+            message=f"Error executing script {full_script_path}",
+            details=str(e),
+        ) from e
     finally:
         sys.path.remove(str(script_dir))
 

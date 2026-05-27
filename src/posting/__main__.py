@@ -3,23 +3,25 @@
 from pathlib import Path
 import click
 import os
-import sys
 
 from click_default_group import DefaultGroup
 from rich.console import Console
 
 from posting.app import Posting
+from posting.cli_errors import handle_cli_errors
+from posting.errors import (
+    FileError,
+    ImportError as PostingImportError,
+    InternalError,
+    ParameterError,
+    ValidationError,
+)
 from posting.collection import Collection
 from posting.config import Settings
 from posting.locations import (
     config_file,
     default_collection_directory,
     theme_directory,
-)
-from posting.startup_check import (
-    StartupValidationError,
-    validate_tui_startup,
-    validate_import_output,
 )
 from posting.variables import load_variables
 
@@ -67,6 +69,7 @@ def cli() -> None:
     help="Path to the .env environment file(s)",
     multiple=True,
 )
+@handle_cli_errors
 def default(collection: str | None = None, env: tuple[str, ...] = ()) -> None:
     create_config_file()
     default_collection = create_default_collection()
@@ -111,6 +114,7 @@ def locate(thing_to_locate: str) -> None:
 @click.option(
     "--type", "-t", default="openapi", help="Specify spec type [openapi, postman]"
 )
+@handle_cli_errors
 def import_spec(spec_path: str, output: str | None, type: str) -> None:
     """Import an OpenAPI specification into a Posting collection."""
     console = Console()
@@ -118,71 +122,60 @@ def import_spec(spec_path: str, output: str | None, type: str) -> None:
         "Importing is currently an experimental feature.", style="bold yellow"
     )
 
-    output_path = None
-    if output:
-        output_path = Path(output)
+    output_path = Path(output) if output else None
+    type_lower = type.lower()
+
+    if type_lower not in {"openapi", "postman"}:
+        raise ParameterError(
+            message=f"Unknown spec type: {type!r}",
+            details="Valid types are: openapi, postman",
+        )
+
+    if type_lower == "openapi":
+        from posting.importing.open_api import import_openapi_spec
+
+        spec_type = "OpenAPI"
         try:
-            validate_import_output(output_path)
-        except StartupValidationError as e:
-            console.print(f"[bold red]Configuration error:[/] {e}")
-            sys.exit(1)
-
-    try:
-        if type.lower() == "openapi":
-            # We defer this import as it takes 64ms on an M4 MacBook Pro,
-            # and is only needed for a single CLI command - not for the main TUI.
-            from posting.importing.open_api import import_openapi_spec
-
-            spec_type = "OpenAPI"
             collection = import_openapi_spec(spec_path)
-            if output_path is None:
-                output_path = (
-                    Path(default_collection_directory()) / f"{collection.name}"
-                )
+        except Exception as e:
+            raise PostingImportError(
+                message=f"Failed to import OpenAPI spec from {spec_path!r}",
+                details=str(e),
+            ) from e
 
-            output_path.mkdir(parents=True, exist_ok=True)
-            collection.path = output_path
-            collection.save_to_disk(output_path)
-        elif type.lower() == "postman":
-            from posting.importing.postman import import_postman_spec, create_env_file
+        if output_path is None:
+            output_path = Path(default_collection_directory()) / f"{collection.name}"
 
-            spec_type = "Postman"
+        output_path.mkdir(parents=True, exist_ok=True)
+        collection.path = output_path
+        collection.save_to_disk(output_path)
+    else:
+        from posting.importing.postman import create_env_file, import_postman_spec
+
+        spec_type = "Postman"
+        try:
             collection, postman_collection = import_postman_spec(spec_path, output)
-            if output_path is None:
-                output_path = (
-                    Path(default_collection_directory()) / f"{collection.name}"
-                )
+        except Exception as e:
+            raise PostingImportError(
+                message=f"Failed to import Postman collection from {spec_path!r}",
+                details=str(e),
+            ) from e
 
-            output_path.mkdir(parents=True, exist_ok=True)
-            collection.path = output_path
-            collection.save_to_disk(output_path)
+        if output_path is None:
+            output_path = Path(default_collection_directory()) / f"{collection.name}"
 
-            # Create the environment file in the collection directory.
-            env_file = create_env_file(
-                output_path, f"{collection.name}.env", postman_collection.variable
-            )
-            console.print(f"Created environment file {str(env_file)!r}.")
-        else:
-            console.print(f"Unknown spec type: {type!r}", style="red")
-            return
+        output_path.mkdir(parents=True, exist_ok=True)
+        collection.path = output_path
+        collection.save_to_disk(output_path)
 
-        console.print(
-            f"Successfully imported {spec_type!r} spec to {str(output_path)!r}"
+        env_file = create_env_file(
+            output_path, f"{collection.name}.env", postman_collection.variable
         )
-    except Exception:
-        console.print("An error occurred during the import process.", style="red")
-        console.print(
-            "Ensure you're importing the correct type of collection.", style="red"
-        )
-        console.print(
-            "For Postman collections, use `posting import --type postman <path>`",
-            style="red",
-        )
-        console.print(
-            "No luck? Please include the traceback below in your issue report.",
-            style="red",
-        )
-        console.print_exception()
+        console.print(f"Created environment file {str(env_file)!r}.")
+
+    console.print(
+        f"[green]Successfully imported {spec_type!r} spec to {str(output_path)!r}[/green]"
+    )
 
 
 @cli.command(name="sponsors")
@@ -209,30 +202,34 @@ def make_posting(
 ) -> Posting:
     """Return a Posting instance with the given collection and environment."""
     try:
-        result = validate_tui_startup(
-            collection=collection if collection else None,
-            env=env,
-        )
-    except StartupValidationError as e:
-        console = Console()
-        console.print(f"[bold red]Configuration error:[/] {e}")
-        sys.exit(1)
-
-    for warning in result.warnings:
-        console = Console()
-        console.print(f"[yellow]Warning:[/] {warning}")
-
-    collection_tree = Collection.from_directory(str(result.collection_path.resolve()))
+        collection_tree = Collection.from_directory(str(collection.resolve()))
+    except Exception as e:
+        raise FileError(
+            message=f"Failed to load collection from {str(collection)!r}",
+            details=str(e),
+        ) from e
 
     # if env empty then load current directory posting.env file if it exists
     if not env and os.path.exists("posting.env"):
         env = ("posting.env",)
 
-    env_paths = tuple(Path(e).resolve() for e in env)
-    settings = Settings(_env_file=env_paths)  # type: ignore[call-arg]
-    load_variables(env_paths, settings.use_host_environment, avoid_cache=True)
+    try:
+        env_paths = tuple(Path(e).resolve() for e in env)
+        settings = Settings(_env_file=env_paths)  # type: ignore[call-arg]
+        load_variables(env_paths, settings.use_host_environment, avoid_cache=True)
+    except Exception as e:
+        raise FileError(
+            message="Failed to load environment files",
+            details=str(e),
+        ) from e
 
-    return Posting(settings, env_paths, collection_tree, not using_default_collection)
+    try:
+        return Posting(settings, env_paths, collection_tree, not using_default_collection)
+    except Exception as e:
+        raise InternalError(
+            message="Failed to initialize Posting application",
+            details=str(e),
+        ) from e
 
 
 if __name__ == "__main__":

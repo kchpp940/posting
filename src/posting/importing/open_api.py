@@ -1,22 +1,23 @@
 from __future__ import annotations
+import json
 import re
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
-import json
 
 import yaml
 from openapi_pydantic import (
+    DataType,
+    MediaType,
     OpenAPI,
-    Reference,
-    SecurityScheme,
     Operation,
+    Reference,
     RequestBody as OpenAPIRequestBody,
     Schema,
-    MediaType,
-    DataType,
+    SecurityScheme,
 )
 from pathlib import Path
 
+from posting.errors import FileError, ValidationError
 
 from posting.collection import (
     VALID_HTTP_METHODS,
@@ -384,11 +385,41 @@ def import_openapi_spec(spec_path: str | Path) -> Collection:
     console.print(f"Importing OpenAPI spec from {spec_path!r}.")
 
     spec_path = Path(spec_path)
-    with open(spec_path, "r") as file:
-        spec = yaml.safe_load(file)
+
+    try:
+        with open(spec_path, "r") as file:
+            spec = yaml.safe_load(file)
+    except IOError as e:
+        raise FileError(
+            message=f"Cannot read spec file: {spec_path}",
+            details=str(e),
+        ) from e
+    except yaml.YAMLError as e:
+        raise ValidationError(
+            message=f"Invalid YAML in spec file: {spec_path}",
+            details=str(e),
+        ) from e
+
+    if not isinstance(spec, dict):
+        raise ValidationError(
+            message=f"Invalid OpenAPI spec format: {spec_path}",
+            details="Spec must be a YAML/JSON object",
+        )
 
     version = spec.get("openapi", "")
-    models = _get_openapi_models(version)
+    if not version:
+        raise ValidationError(
+            message=f"Missing OpenAPI version in spec: {spec_path}",
+            details="Spec must contain an 'openapi' field",
+        )
+
+    try:
+        models = _get_openapi_models(version)
+    except ValueError as e:
+        raise ValidationError(
+            message=str(e),
+            details=f"Found version: {version!r}",
+        ) from e
 
     info = APIInfo(**spec.get("info", {}))
     external_docs = (

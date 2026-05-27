@@ -5,12 +5,11 @@ from pathlib import Path
 from string import Template
 from typing import Any, Literal, get_args
 import httpx
-from pydantic import BaseModel, Field, HttpUrl, field_validator
+from pydantic import BaseModel, Field, HttpUrl
 import rich
 import os
 from textual import log
 from posting.auth import HttpxBearerTokenAuth
-from posting.startup_check import validate_proxy_url, StartupValidationError
 from posting.tuple_to_multidict import tuples_to_dict
 from posting.variables import SubstitutionError
 from posting.version import VERSION
@@ -107,15 +106,6 @@ class Options(BaseModel):
     attach_cookies: bool = Field(default=True)
     proxy_url: str = Field(default="")
     timeout: float = Field(default=5.0)
-
-    @field_validator("proxy_url")
-    @classmethod
-    def validate_proxy_url(cls, v: str) -> str:
-        if v:
-            error = validate_proxy_url(v)
-            if error:
-                raise ValueError(error)
-        return v
 
 
 class RequestBody(BaseModel):
@@ -492,30 +482,16 @@ class Collection(BaseModel):
         """Load all request models into a tree structure from a directory containing .posting.yaml files.
 
         Args:
-            directory: The path to the directory containing .posting.yaml files.
+            directory_path: The path to the directory containing .posting.yaml files.
 
         Returns:
             Collection: The root collection containing all loaded requests and subcollections.
-
-        Raises:
-            StartupValidationError: If the directory does not exist or is not a directory.
         """
         if directory:
             directory_path = Path(directory)
         else:
             directory_path = Path.cwd()
             directory = str(directory_path)
-
-        directory_path = directory_path.resolve()
-
-        if not directory_path.exists():
-            raise StartupValidationError(
-                f"Collection directory does not exist: {directory_path}"
-            )
-        if not directory_path.is_dir():
-            raise StartupValidationError(
-                f"Collection path is not a directory: {directory_path}"
-            )
 
         request_files = directory_path.rglob("*.posting.yaml")
         collection_name = directory_path.name
@@ -582,15 +558,7 @@ def load_request_from_yaml(file_path: str) -> RequestModel:
 
     Returns:
         RequestModel: The request model loaded from the YAML file.
-
-    Raises:
-        StartupValidationError: If the file contains invalid configuration (e.g., bad proxy URL).
     """
     with open(file_path, "r", encoding="utf-8") as file:
         data = load(file, Loader=Loader)
-        try:
-            return RequestModel(**data, path=Path(file_path))
-        except ValueError as e:
-            raise StartupValidationError(
-                f"Invalid configuration in {file_path}: {e}"
-            ) from e
+        return RequestModel(**data, path=Path(file_path))
